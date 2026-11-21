@@ -41,13 +41,13 @@ const bindings = { DEPLOYMENT_ENV: "test", EXPECTED_D1_ID: "11111111-1111-1111-1
   CAMPAIGN_ID: config.campaignId, TIMEZONE: config.timezone, CAMPAIGN_START: config.startDay,
   REPORT_TIME: config.reportTime, GOAL: "1000000", MAX_AMOUNT: "1000000",
   ALLOWED_CHAT_IDS: "-1001,-1002", REPORT_CHAT_ID: "-1001" };
-async function open(persist?: string) {
+async function open(persist?: string, candidateAdminIds = "43", fallbackAdminIds = candidateAdminIds) {
   const sends: { worker: string; chat_id: number; text: string }[] = [];
   const runtime = new Miniflare({ d1Persist: persist, workers: ["legacy", "candidate", "fallback", "drain"].map(name => ({
     name, modules: true, script: name === "legacy" ? legacy : name === "drain"
       ? "export default {async fetch(request){await request.arrayBuffer();return new Response('Maintenance',{status:503})},async scheduled(event,env,ctx){await env.DB.prepare('SELECT 1').first();}}" : candidate,
     d1Databases: { DB: "a05-shared-transition" },
-    bindings: { ...bindings, ADMIN_IDS: name === "legacy" ? "42" : "43" },
+    bindings: { ...bindings, ADMIN_IDS: name === "legacy" ? "42" : name === "fallback" ? fallbackAdminIds : candidateAdminIds },
     outboundService: async (request: unknown) => {
       const body = await (request as Request).json() as { chat_id: number; text: string };
       sends.push({ worker: name, ...body });
@@ -219,5 +219,127 @@ test("A05 coordinated drain, SQL fault, webhook retry, restart and compatible fr
     expect(await r.db.prepare("SELECT COUNT(*) n FROM event_log").first("n")).toBe(1);
     expect(await r.db.prepare("SELECT silent FROM campaign_controls").first("silent")).toBe(1);
   } catch (error) { throw new Error(`A05 transition phase ${phase}`, { cause: error }); }
+  finally { await r.runtime.dispose(); }
+}, 30_000);
+
+test("P3 sequential candidate drain and frozen fallback restart preserve the same 0009 D1", async () => {
+  const persist = join(directory, "persistent-sequential-fallback-d1");
+  let r = await open(persist, "42,43", "42,43");
+  let phase = "migrate/seed";
+  const projection = async (db: D1Database) => ({
+    contributions: (await db.prepare("SELECT source_chat_id,message_id,source_amount,override_amount,effective_amount FROM contributions ORDER BY source_chat_id,message_id").all()).results,
+    eventCount: await db.prepare("SELECT COUNT(*) n FROM event_log").first("n"),
+    boundaries: (await db.prepare("SELECT campaign_id,chat_id,first_message_id,original_not_before,reason,approved_by FROM automatic_intake_boundaries ORDER BY chat_id").all()).results,
+    adjustments: (await db.prepare("SELECT adjustment_key,actor_id,source_chat_id,message_id,action,amount,old_amount,new_amount,reason FROM admin_adjustments ORDER BY adjustment_key").all()).results,
+    controls: (await db.prepare("SELECT * FROM campaign_controls ORDER BY campaign_id").all()).results,
+    watermarks: (await db.prepare("SELECT * FROM campaign_silent_watermarks ORDER BY campaign_id,actor_id").all()).results,
+    notices: (await db.prepare("SELECT notice_key,state,publication_hold,claim_token,sent_message_id FROM notices ORDER BY notice_key").all()).results,
+    reports: (await db.prepare("SELECT campaign_id,day,timezone,period_start,period_end,snapshot_at,day_total,total,correction,goal,target_chat_id,status,publication_hold,telegram_message_id FROM daily_reports ORDER BY campaign_id,day").all()).results,
+    reportAudit: (await db.prepare("SELECT campaign_id,day,at,from_state,to_state,attempt_token,target_chat_id,error FROM report_audit ORDER BY id").all()).results,
+    operations: (await db.prepare("SELECT event_key,kind,actor_id,source_chat_id,message_id,detail FROM operational_events ORDER BY event_key").all()).results,
+  });
+  try {
+    await migrate(r.db); await seed(r.db);
+    await r.db.prepare("UPDATE automatic_intake_boundaries SET first_message_id=600 WHERE campaign_id='test' AND chat_id=-1002").run();
+    await r.db.prepare(`INSERT INTO daily_reports(campaign_id,day,timezone,period_start,period_end,snapshot_at,day_total,total,correction,goal,target_chat_id,body,status,publication_hold,telegram_message_id,updated_at)
+      VALUES('test',?,'Europe/Moscow',1,2,3,108,108,0,1000000,-1001,'Synthetic immutable report','SENT',0,700,3)`)
+      .bind(config.startDay).run();
+    phase = "candidate-only inputs and queue";
+    expect((await r.webhook("candidate", admin(500, "/silent on", 43, date + 10))).status).toBe(200);
+
+    const source = { message_id: 501, date, from: { id: 77, is_bot: false },
+      chat: { id: -1001, type: "supergroup" }, text: "108" };
+    expect((await r.webhook("candidate", { update_id: 501, message: source })).status).toBe(200);
+    expect((await r.webhook("candidate", { update_id: 502, edited_message: { ...source, text: "200", edit_date: date + 1 } })).status).toBe(200);
+    expect((await r.webhook("candidate", { update_id: 502, edited_message: { ...source, text: "200", edit_date: date + 1 } })).status).toBe(200);
+    await adjust(r.db, { ...config, adminIds: [42, 43] }, { key: "p3-sequential-zero-override", actorId: 43,
+      chatId: -1001, messageId: 501, amount: 0, reason: "Synthetic zero override", now: now + 1000 });
+
+    const beforeBoundary = { message_id: 599, date, from: { id: 77, is_bot: false },
+      chat: { id: -1002, type: "supergroup" }, text: "75" };
+    expect((await r.webhook("candidate", { update_id: 599, message: beforeBoundary })).status).toBe(200);
+    const atBoundary = { ...beforeBoundary, message_id: 600, text: "25" };
+    expect((await r.webhook("candidate", { update_id: 600, message: atBoundary })).status).toBe(200);
+
+    const deniedRetry = admin(509, `/report_retry ${config.startDay} Synthetic retry denied while silent`, 43, date + 11);
+    expect((await r.webhook("candidate", deniedRetry)).status).toBe(200);
+    expect(await r.db.prepare("SELECT COUNT(*) n FROM operational_events WHERE kind='REPORT_RESOLUTION_DENIED' AND actor_id=43").first("n")).toBe(1);
+
+    const invalid = { message_id: 503, date, from: { id: 77, is_bot: false },
+      chat: { id: -1001, type: "supergroup" }, text: "-5" };
+    expect((await r.webhook("candidate", { update_id: 503, message: invalid })).status).toBe(200);
+    expect((await r.webhook("candidate", { update_id: 504, edited_message: { ...invalid, text: "1.5", edit_date: date + 1 } })).status).toBe(200);
+    await enqueueNotice(r.db, config, "rejected:sequential-held", -1001, "Synthetic held across restart", now, 503);
+    await r.db.prepare("INSERT INTO notices(notice_key,campaign_id,chat_id,body,state,created_at,claimed_at,claim_token) VALUES('admin:sequential-crash','test',43,'Synthetic crashed admin action','SENDING',1,1,'sequential-lost-claim')").run();
+    await r.db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,reply_message_id,body,state,created_at,sent_message_id)
+      VALUES('rejected:sequential-sent','test',-1001,503,'Synthetic previously sent sibling','SENT',1,701),
+            ('rejected:sequential-uncertain','test',-1001,503,'Synthetic uncertain sibling','UNCERTAIN',1,NULL)`)
+      .run();
+    await r.cron("candidate");
+    expect(r.sends.every(s => s.chat_id === 43)).toBe(true); // Private admin confirmations are allowed; group output is fenced.
+    expect(r.sends.filter(s => s.chat_id < 0)).toEqual([]);
+    const beforeStop = await projection(r.db);
+    expect(beforeStop.contributions).toContainEqual({ source_chat_id: -1001, message_id: 501, source_amount: 200, override_amount: 0, effective_amount: 0 });
+    expect(beforeStop.contributions).toContainEqual({ source_chat_id: -1002, message_id: 600, source_amount: 25, override_amount: null, effective_amount: 25 });
+    expect(beforeStop.contributions.some((c: any) => c.source_chat_id === -1002 && c.message_id === 599)).toBe(false);
+    expect(beforeStop.adjustments).toContainEqual({ adjustment_key: "p3-sequential-zero-override", actor_id: 43, source_chat_id: -1001,
+      message_id: 501, action: "OVERRIDE", amount: 0, old_amount: 200, new_amount: 0, reason: "Synthetic zero override" });
+    expect(beforeStop.notices).toContainEqual({ notice_key: "rejected:sequential-held", state: "PENDING", publication_hold: 1,
+      claim_token: null, sent_message_id: null });
+    expect(beforeStop.notices.find((n: any) => n.notice_key === "admin:sequential-crash")?.state).toBe("UNCERTAIN");
+    expect(beforeStop.notices.find((n: any) => n.notice_key === "admin:sequential-crash")?.claim_token).toBe("sequential-lost-claim");
+    expect(beforeStop.notices.find((n: any) => n.notice_key === "rejected:sequential-sent")).toMatchObject({ state: "SENT", sent_message_id: 701 });
+    expect(beforeStop.notices.find((n: any) => n.notice_key === "rejected:sequential-uncertain")?.state).toBe("UNCERTAIN");
+    const immutableReport = beforeStop.reports[0];
+    expect(immutableReport).toMatchObject({ day: config.startDay, day_total: 108, total: 108, status: "SENT", telegram_message_id: 700 });
+    const deniedReceipt = await r.db.prepare("SELECT event_key,kind,actor_id,detail FROM operational_events WHERE kind='REPORT_RESOLUTION_DENIED' AND actor_id=43").first<any>();
+
+    // All candidate work above is awaited; dispose is the local drain fence. Reopen the same
+    // D1 on the pinned bundle with the same A+B config to prove the saved denial on exact replay.
+    phase = "serial stop/reopen on same A+B config";
+    await r.runtime.dispose(); r = await open(persist, "42,43", "42,43");
+    expect(await projection(r.db)).toEqual(beforeStop);
+
+    phase = "fallback-only writes after restart";
+    expect((await r.webhook("fallback", { update_id: 502, edited_message: { ...source, text: "200", edit_date: date + 1 } })).status).toBe(200);
+    expect((await r.webhook("fallback", { update_id: 507, edited_message: { ...source, text: "250", edit_date: date + 2 } })).status).toBe(200);
+    expect((await r.webhook("fallback", deniedRetry)).status).toBe(200); // Authorized exact replay returns the saved denied decision.
+    const nextSource = { message_id: 505, date, from: { id: 88, is_bot: false },
+      chat: { id: -1001, type: "supergroup" }, text: "300" };
+    expect((await r.webhook("fallback", { update_id: 505, message: nextSource })).status).toBe(200);
+    expect((await r.webhook("fallback", { update_id: 506, edited_message: { ...nextSource, text: "400", edit_date: date + 1 } })).status).toBe(200);
+    await r.db.prepare("INSERT INTO notices(notice_key,campaign_id,chat_id,body,state,created_at) VALUES('admin:sequential-revoked','test',43,'Synthetic pending admin notice','PENDING',1)").run();
+    const afterFallback = await projection(r.db);
+    expect(afterFallback.contributions).toEqual([
+      { source_chat_id: -1002, message_id: 600, source_amount: 25, override_amount: null, effective_amount: 25 },
+      { source_chat_id: -1001, message_id: 501, source_amount: 250, override_amount: 0, effective_amount: 0 },
+      { source_chat_id: -1001, message_id: 503, source_amount: 0, override_amount: null, effective_amount: 0 },
+      { source_chat_id: -1001, message_id: 505, source_amount: 400, override_amount: null, effective_amount: 400 },
+    ]);
+    expect(afterFallback.boundaries).toEqual(beforeStop.boundaries);
+    expect(afterFallback.adjustments).toEqual(beforeStop.adjustments);
+    expect(afterFallback.eventCount).toBeGreaterThanOrEqual(beforeStop.eventCount as number);
+    expect(afterFallback.controls).toEqual(beforeStop.controls);
+    expect(afterFallback.watermarks).toEqual(beforeStop.watermarks);
+    expect(afterFallback.reports).toEqual(beforeStop.reports);
+    expect(afterFallback.reportAudit).toEqual(beforeStop.reportAudit);
+    expect(await r.db.prepare("SELECT event_key,kind,actor_id,detail FROM operational_events WHERE event_key=?").bind(deniedReceipt.event_key).first()).toEqual(deniedReceipt);
+    expect(afterFallback.notices.find((n: any) => n.notice_key === "rejected:sequential-held")).toMatchObject({ state: "PENDING", publication_hold: 1 });
+    expect(afterFallback.notices.find((n: any) => n.notice_key === "admin:sequential-crash")?.state).toBe("UNCERTAIN");
+    expect(afterFallback.notices.find((n: any) => n.notice_key === "admin:sequential-revoked")?.state).toBe("PENDING");
+
+    // Role/config transition is a second serialized restart. Only after the old process has
+    // drained do we remove B; its pending private action must terminally fail without a send.
+    phase = "serial B-revocation and Cron deny";
+    await r.runtime.dispose(); r = await open(persist, "42,43", "42");
+    await r.cron("fallback");
+    const afterRevoke = await projection(r.db);
+    expect(afterRevoke.notices.find((n: any) => n.notice_key === "admin:sequential-revoked")).toMatchObject({ state: "FAILED_KNOWN", claim_token: null, sent_message_id: null });
+    expect(await r.db.prepare("SELECT COUNT(*) n FROM operational_events WHERE kind='NOTICE_AUTH_DENIED' AND detail LIKE '%admin:sequential-revoked%'").first("n")).toBe(1);
+    expect(afterRevoke.notices.find((n: any) => n.notice_key === "rejected:sequential-sent")).toMatchObject({ state: "SENT", sent_message_id: 701 });
+    expect(afterRevoke.notices.find((n: any) => n.notice_key === "rejected:sequential-uncertain")?.state).toBe("UNCERTAIN");
+    expect(r.sends.some(s => s.chat_id === 43 || s.chat_id < 0)).toBe(false);
+    expect(r.sends.filter(s => s.chat_id < 0)).toEqual([]);
+  } catch (error) { throw new Error(`P3 sequential fallback phase ${phase}`, { cause: error }); }
   finally { await r.runtime.dispose(); }
 }, 30_000);
