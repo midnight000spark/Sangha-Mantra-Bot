@@ -1,38 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { deliverNotices, enqueueNotice, handleAdmin, notifyOperators } from "../src/admin";
 import type { Config } from "../src/types";
-import { setTestSilence, testConfig } from "./db";
+import { gateD1At, setTestSilence, testConfig } from "./db";
 import { ingest } from "../src/core";
 
 const now = Date.parse("2026-11-10T21:05:00Z");
 const denied = "Administrator access revoked before notice delivery";
-
-/** Interleave at the real statement boundary, retaining the underlying SQL/claim semantics. */
-function atFinalGate(db: D1Database, action: () => Promise<unknown>, afterRead = false): D1Database {
-  let used = false;
-  return new Proxy(db, { get(target, property) {
-    if (property !== "prepare") {
-      const value = Reflect.get(target, property);
-      return typeof value === "function" ? value.bind(target) : value;
-    }
-    return (sql: string) => {
-      const original = target.prepare(sql);
-      if (!sql.includes("SELECT 1 FROM notices WHERE")) return original;
-      const wrap = (statement: D1PreparedStatement): D1PreparedStatement => new Proxy(statement, { get(s, p) {
-        if (p === "bind") return (...values: (string | number | null)[]) => wrap(s.bind(...values));
-        if (p === "first") return async () => {
-          if (used) return s.first();
-          used = true;
-          if (afterRead) { const row = await s.first(); await action(); return row; }
-          await action(); return s.first();
-        };
-        const value = Reflect.get(s, p);
-        return typeof value === "function" ? value.bind(s) : value;
-      } });
-      return wrap(original);
-    };
-  } });
-}
 
 export function noticeAuthorizationCases(label: string, open: () => Promise<{ db: D1Database; close?: () => Promise<void> }>) {
   let db: D1Database;
@@ -109,32 +82,31 @@ export function noticeAuthorizationCases(label: string, open: () => Promise<{ db
 
   for (const afterRead of [false, true]) run(`revocation ${afterRead ? "after" : "before"} final D1 read is checked before transport`, async () => {
     await queue();
-    const controlled = atFinalGate(db, async () => { config.adminIds = [43]; }, afterRead);
+    const controlled = gateD1At(db, "INSERT INTO telegram_outbound_attempts", afterRead, async () => { config.adminIds = [43]; });
     await deliverNotices(controlled, config, "local-dummy-token", now);
     expect(sends).toEqual([]);
     expect((await row())?.state).toBe("FAILED_KNOWN");
   });
 
-  run("authorization exception fails closed and expired claim requires inspection", async () => {
+  run("authorization exception fails closed before the atomic claim commits", async () => {
     await queue();
     Object.defineProperty(config, "adminIds", { get() { throw new Error("authorization unavailable"); } });
     await expect(deliver()).rejects.toThrow("authorization unavailable");
     expect(sends).toEqual([]);
-    expect((await row())?.state).toBe("SENDING");
-    await deliver(now + 300_001);
-    expect((await row())?.state).toBe("UNCERTAIN");
+    expect((await row())?.state).toBe("PENDING");
     expect(await audits()).toEqual([]);
   });
 
-  run("final D1 SQL failure never grants send and lease expiry never retries", async () => {
+  run("atomic claim/admission SQL failure rolls back without an HTTP-capable lease", async () => {
     await queue();
-    const controlled = atFinalGate(db, () => db.prepare("SELECT * FROM missing_authorization_gate").first());
+    const controlled = gateD1At(db, "INSERT INTO telegram_outbound_attempts", false,
+      () => db.prepare("SELECT * FROM missing_authorization_gate").first());
     await expect(deliverNotices(controlled, config, "local-dummy-token", now)).rejects.toThrow();
     expect(sends).toEqual([]);
-    expect((await row())?.state).toBe("SENDING");
+    expect((await row())?.state).toBe("PENDING");
     await deliver(now + 300_001);
-    expect((await row())?.state).toBe("UNCERTAIN");
-    expect(sends).toEqual([]);
+    expect((await row())?.state).toBe("SENT");
+    expect(sends).toHaveLength(1);
   });
 
   for (const failure of ["audit", "state"]) run(`denial batch ${failure} failure rolls back state and audit without sending`, async () => {
@@ -156,7 +128,8 @@ export function noticeAuthorizationCases(label: string, open: () => Promise<{ db
 
   run("lost claim cannot send or record denial for another owner", async () => {
     await queue(); config.adminIds = [43];
-    const controlled = atFinalGate(db, () => db.prepare("UPDATE notices SET claim_token='other-owner' WHERE notice_key='admin:queued'").run());
+    const controlled = gateD1At(db, "INSERT INTO telegram_outbound_attempts", false,
+      () => db.prepare("UPDATE notices SET state='SENDING',claim_token='other-owner' WHERE notice_key='admin:queued'").run());
     await deliverNotices(controlled, config, "local-dummy-token", now);
     expect(sends).toEqual([]);
     expect((await row())?.state).toBe("SENDING");

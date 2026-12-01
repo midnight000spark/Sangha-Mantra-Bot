@@ -2,37 +2,15 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { deliverNotices, enqueueNotice, handleAdmin } from "../src/admin";
 import { adjust, ingest, inspect } from "../src/core";
 import { parseAmount } from "../src/parser";
-import { setTestSilence, testConfig as config } from "./db";
+import { gateD1At, setTestSilence, testConfig as config } from "./db";
 
 const now = Date.parse("2026-11-10T21:05:00Z");
 const date = now / 1000 - 100;
 const stale = "Source revision no longer confirms warning";
 
-/** Deterministic statement interleaving, also used against real D1. */
-export function sourceGate(db: D1Database, action: () => Promise<unknown>, afterRead = false): D1Database {
-  let used = false;
-  return new Proxy(db, { get(target, property) {
-    if (property !== "prepare") {
-      const value = Reflect.get(target, property);
-      return typeof value === "function" ? value.bind(target) : value;
-    }
-    return (sql: string) => {
-      const original = target.prepare(sql);
-      if (!sql.includes("SELECT 1 FROM notices WHERE")) return original;
-      const wrap = (s: D1PreparedStatement): D1PreparedStatement => new Proxy(s, { get(stmt, p) {
-        if (p === "bind") return (...v: (string | number | null)[]) => wrap(stmt.bind(...v));
-        if (p === "first") return async () => {
-          if (used) return stmt.first();
-          used = true;
-          if (afterRead) { const row = await stmt.first(); await action(); return row; }
-          await action(); return stmt.first();
-        };
-        const value = Reflect.get(stmt, p);
-        return typeof value === "function" ? value.bind(stmt) : value;
-      } });
-      return wrap(original);
-    };
-  } });
+/** Deterministic barrier immediately before or after the atomic D1 admission batch. */
+export function sourceGate(db: D1Database, action: () => Promise<unknown>, afterAdmission = false): D1Database {
+  return gateD1At(db, "INSERT INTO telegram_outbound_attempts", afterAdmission, action);
 }
 
 export function noticeSourceCases(label: string, open: () => Promise<{ db: D1Database; close?: () => Promise<void> }>) {
@@ -127,12 +105,12 @@ export function noticeSourceCases(label: string, open: () => Promise<{ db: D1Dat
     if (afterRead) { expect(sends).toEqual(["warning:bad"]); expect((await row())?.state).toBe("SENT"); }
     else await canceled();
   });
-  run("SQL failure at final gate fails closed; lease becomes UNCERTAIN", async () => {
+  run("atomic admission SQL failure leaves the outbox unclaimed and sends nothing", async () => {
     await invalid();
     const controlled = sourceGate(db, () => db.prepare("SELECT * FROM missing_source_gate_table").first());
     await expect(deliverNotices(controlled, config, "synthetic-token", now)).rejects.toThrow();
-    expect(sends).toEqual([]); expect((await row())?.state).toBe("SENDING");
-    await deliver(now + 300_001); expect((await row())?.state).toBe("UNCERTAIN"); expect(sends).toEqual([]);
+    expect(sends).toEqual([]); expect((await row())?.state).toBe("PENDING");
+    await deliver(now + 300_001); expect((await row())?.state).toBe("SENT"); expect(sends).toEqual(["warning:bad"]);
   });
   for (const failure of ["audit", "state"]) run(`stale cancellation ${failure} SQL failure rolls back and sends nothing`, async () => {
     await invalid(); await input("good", "108", date + 1, true);
@@ -147,7 +125,7 @@ export function noticeSourceCases(label: string, open: () => Promise<{ db: D1Dat
   });
   run("lost claim cannot send or cancel another owner", async () => {
     await invalid();
-    await deliverNotices(sourceGate(db, () => db.prepare("UPDATE notices SET claim_token='other-owner' WHERE notice_key=?")
+    await deliverNotices(sourceGate(db, () => db.prepare("UPDATE notices SET state='SENDING',claim_token='other-owner' WHERE notice_key=?")
       .bind(key("bad")).run()), config, "synthetic-token", now);
     expect(sends).toEqual([]); expect((await row())?.state).toBe("SENDING");
     expect((await row())?.claim_token).toBe("other-owner");

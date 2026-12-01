@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { formatReport, resolveReport, runReports, type DailyReport } from "../src/reports";
 import type { SendResult } from "../src/telegram";
 import { localDay } from "../src/time";
-import { createTestDb, testConfig } from "./db";
+import { createTestDb, initializeTestDb, testConfig } from "./db";
 
 const config = { ...testConfig, startDay: "2026-11-10" };
 const firstRun = Date.parse("2026-11-10T21:05:00Z");
@@ -10,11 +10,7 @@ const nextRun = Date.parse("2026-11-11T21:05:00Z");
 
 async function fixture() {
   const db = await createTestDb();
-  await db.prepare(`INSERT INTO campaigns(id, timezone, start_day, goal, report_chat_id)
-    VALUES (?, ?, ?, ?, ?)`).bind(config.campaignId, config.timezone, config.startDay, config.goal, config.reportChatId).run();
-  await db.prepare(`INSERT INTO chat_aliases(chat_id,campaign_id) VALUES (?,?)`)
-    .bind(config.allowedChatIds[0]!, config.campaignId).run();
-  await db.prepare("INSERT INTO automatic_intake_boundaries VALUES(?,-1001,1,NULL,'Synthetic fixture',42,1)").bind(config.campaignId).run();
+  await initializeTestDb(db, config);
   return db;
 }
 

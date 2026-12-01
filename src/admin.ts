@@ -3,18 +3,30 @@ import { adminHelp, dateText, inspectText, number, stateText } from "./admin-tex
 import { silenceState, setSilence } from "./controls";
 import type { Config } from "./types";
 import { adjust, DomainError, importContribution, inspect, totals } from "./core";
-import { resolveReport } from "./reports";
+import { decideReport } from "./reports";
 import { sendTelegramMessage, type ReplyMarkup, type TelegramMessage } from "./telegram";
+import {
+  outboundAdmissionStatement,
+  beginOutboundInvocation,
+  finishOutboundInvocation,
+  sendAdmittedCampaignTelegramMessage,
+  stopOutbound,
+  reopenOutbound,
+  resolveOutboundAttempt,
+  resolveOutboundInvocation,
+  type OutboundInvocation,
+} from "./outbound";
 
 export async function enqueueNotice(db: D1Database, config: Config, key: string, chatId: number, body: string, now: number, replyId?: number, eventAt = now, sourceEventKey?: string): Promise<void> {
   // Revision-specific intents may replace unsent obsolete warnings. Keep the existing
   // once-per-message behavior once a warning has actually been confirmed SENT.
   await db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,reply_message_id,body,created_at,publication_hold,source_event_key)
-    SELECT ?,?,?,?,?,?,CASE WHEN ?<0 AND EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND (silent=1 OR notices_not_before>=?)) THEN 1 ELSE 0 END,?
+    SELECT ?,?,?,?,?,?,CASE WHEN NOT EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
+      OR (?<0 AND EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND (silent=1 OR notices_not_before>=?))) THEN 1 ELSE 0 END,?
     WHERE ? IS NULL OR NOT EXISTS(SELECT 1 FROM notices n WHERE n.campaign_id=? AND n.chat_id=?
       AND n.reply_message_id=? AND n.notice_key LIKE 'rejected:%' AND n.state='SENT')
     ON CONFLICT(notice_key) DO NOTHING`)
-    .bind(key, config.campaignId, chatId, replyId ?? null, body.slice(0, 4000), now, chatId, config.campaignId, eventAt,
+    .bind(key, config.campaignId, chatId, replyId ?? null, body.slice(0, 4000), now, config.campaignId, chatId, config.campaignId, eventAt,
       sourceEventKey ?? null, sourceEventKey ?? null, config.campaignId, chatId, replyId ?? null).run();
 }
 
@@ -31,27 +43,89 @@ const currentWarningSource = `EXISTS(SELECT 1 FROM event_log e JOIN contribution
       AND c.version_date=e.version_date AND c.is_edit=e.is_edit)
       OR (c.source_state='REVIEW' AND e.outcome='NEEDS_REVIEW')))`;
 
-export async function deliverNotices(db: D1Database, config: Config, token: string, now = Date.now()): Promise<void> {
+// For rejected: warnings the send identity is campaign + source chat + source message.
+// Another attempt in SENDING/UNCERTAIN/SENT closes automatic delivery; proven known
+// non-sends (FAILED_KNOWN) do not. Legacy rows block by proven route/IDs even without a source key.
+const blockingSibling = `EXISTS(SELECT 1 FROM notices o WHERE o.campaign_id=notices.campaign_id
+  AND o.chat_id=notices.chat_id AND o.reply_message_id=notices.reply_message_id
+  AND o.notice_key LIKE 'rejected:%' AND o.notice_key<>notices.notice_key
+  AND o.state IN ('SENDING','UNCERTAIN','SENT'))`;
+// Unbound legacy candidates keep their existing fail-closed source triage (FAILED_KNOWN);
+// they still block bound revisions above. Bound blocked intents stay PENDING for manual review.
+const siblingFence = `(notice_key NOT LIKE 'rejected:%' OR source_event_key IS NULL OR NOT ${blockingSibling})`;
+
+export async function deliverNotices(
+  db: D1Database, config: Config, token: string, now = Date.now(),
+  send: typeof sendTelegramMessage = sendTelegramMessage, suppliedInvocation?: OutboundInvocation | string,
+): Promise<void> {
+  const owned = typeof suppliedInvocation !== "object" || suppliedInvocation === null;
+  const invocation = owned
+    ? await beginOutboundInvocation(db, config, "LOCAL", typeof suppliedInvocation === "string" ? suppliedInvocation : undefined)
+    : suppliedInvocation;
+  try {
+    await deliverNoticesInInvocation(db, config, token, now, send, invocation);
+  } finally {
+    if (owned) await finishOutboundInvocation(db, invocation);
+  }
+}
+
+async function deliverNoticesInInvocation(
+  db: D1Database, config: Config, token: string, now: number,
+  send: typeof sendTelegramMessage, invocation: OutboundInvocation,
+): Promise<void> {
   await db.prepare(`UPDATE notices SET state='UNCERTAIN',last_error='Sender lease expired; inspect Telegram before retry'
     WHERE campaign_id=? AND state='SENDING' AND claimed_at<?`).bind(config.campaignId, now - 300_000).run();
-  const pending = await db.prepare(`SELECT notice_key FROM notices WHERE campaign_id=? AND state='PENDING' AND publication_hold=0
-      AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1)) ORDER BY created_at LIMIT 2`)
-    .bind(config.campaignId, config.campaignId).all<{ notice_key: string }>();
+  // Prefilter blocked siblings before LIMIT so they cannot starve independent notices.
+  const pending = await db.prepare(`SELECT notice_key,chat_id FROM notices WHERE campaign_id=? AND state='PENDING' AND publication_hold=0
+      AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1))
+      AND EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
+      AND ${siblingFence} ORDER BY created_at LIMIT 2`)
+    .bind(config.campaignId, config.campaignId, config.campaignId).all<{ notice_key: string; chat_id: number }>();
   for (const row of pending.results) {
     const claim = crypto.randomUUID();
-    const notice = await db.prepare(`UPDATE notices SET state='SENDING',claim_token=?,claimed_at=?
+    const adminNotice = /^(?:ui|admin|alert):/.test(row.notice_key);
+    const authorized = !adminNotice || config.adminIds.includes(row.chat_id);
+    const descriptor = {
+      operation: "NOTICE" as const, businessKey: row.notice_key, invocationId: invocation.invocationId,
+      generation: invocation.generation, claimToken: claim, targetChatId: row.chat_id,
+    };
+    // Claim and durable admission commit in one D1 batch. A STOP cannot interleave
+    // between them; the independent transport-start fence still runs before fetch.
+    const [claimResult, admissionResult] = await db.batch([
+      db.prepare(`UPDATE notices SET state='SENDING',claim_token=?,claimed_at=?
       WHERE notice_key=? AND state='PENDING' AND publication_hold=0
-        AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1)) RETURNING chat_id,body,reply_message_id,reply_markup`)
-      .bind(claim, now, row.notice_key, config.campaignId).first<{ chat_id: number; body: string; reply_message_id: number | null; reply_markup: string | null }>();
+        AND chat_id=?
+        AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1))
+        AND EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
+        AND ${siblingFence} RETURNING chat_id,body,reply_message_id,reply_markup`)
+      .bind(claim, now, row.notice_key, row.chat_id, config.campaignId, config.campaignId),
+      outboundAdmissionStatement(db, config, descriptor, {
+        sql: `EXISTS(SELECT 1 FROM notices WHERE notice_key=? AND campaign_id=c.campaign_id AND state='SENDING'
+          AND claim_token=? AND publication_hold=0 AND chat_id=?
+          AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=c.campaign_id AND silent=1))
+          AND (notice_key NOT LIKE 'rejected:%' OR (${currentWarningSource} AND NOT ${blockingSibling}))) AND ?=1`,
+        values: [row.notice_key, claim, row.chat_id, Number(authorized)],
+      }, now),
+    ]);
+    if (!claimResult || !admissionResult) throw new Error("D1 outbox claim batch returned an incomplete result");
+    const notice = claimResult.results?.[0] as { chat_id: number; body: string; reply_message_id: number | null; reply_markup: string | null } | undefined;
     if (!notice) continue;
-    // Final source/publication fence. A later D1 commit can still race the external API;
-    // no await is introduced between this read, A02 authorization and transport invocation.
-    const permitted = await db.prepare(`SELECT 1 FROM notices WHERE notice_key=? AND state='SENDING' AND claim_token=?
-      AND campaign_id=? AND publication_hold=0
-      AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1))
-      AND (notice_key NOT LIKE 'rejected:%' OR ${currentWarningSource})`)
-      .bind(row.notice_key, claim, config.campaignId, config.campaignId).first();
-    if (!permitted) {
+    const attemptId = (admissionResult.results?.[0] as { attempt_id: string } | undefined)?.attempt_id ?? null;
+    if (!attemptId) {
+      if (adminNotice && !authorized) {
+        await db.batch([
+          db.prepare(`INSERT INTO operational_events(event_key,campaign_id,kind,source_chat_id,detail,created_at)
+            SELECT ?,campaign_id,'NOTICE_AUTH_DENIED',chat_id,?,? FROM notices
+            WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
+            .bind(`notice-auth-denied:${claim}`, JSON.stringify({ noticeKey: row.notice_key, reason: "ADMIN_ACCESS_REVOKED" }),
+              now, row.notice_key, config.campaignId, claim),
+          db.prepare(`UPDATE notices SET state='FAILED_KNOWN',last_error='Administrator access revoked before notice delivery',
+            sent_message_id=NULL,claim_token=NULL,claimed_at=NULL
+            WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
+            .bind(row.notice_key, config.campaignId, claim),
+        ]);
+        continue;
+      }
       // Terminal known non-send, never SENT. Audit/state are atomic and claim-fenced.
       // Recheck in the cancellation transaction: a lost claim cannot cancel another sender.
       const staleWarning = `notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?
@@ -65,33 +139,52 @@ export async function deliverNotices(db: D1Database, config: Config, token: stri
           sent_message_id=NULL,claim_token=NULL,claimed_at=NULL WHERE ${staleWarning}`)
           .bind(row.notice_key, config.campaignId, claim),
       ]);
+      // A transient sibling/source-policy refusal that has cleared by this read does not
+      // create a permanent hold. STOP, silent, lost ownership and unresolved same-key attempts
+      // stay held by the second claim-fenced UPDATE below.
+      await db.prepare(`UPDATE notices SET state='PENDING',claim_token=NULL,claimed_at=NULL
+        WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=? AND publication_hold=0
+          AND EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
+          AND (chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1))
+          AND NOT EXISTS(SELECT 1 FROM telegram_outbound_attempts a WHERE a.campaign_id=notices.campaign_id
+            AND a.operation='NOTICE' AND a.business_key=notices.notice_key AND a.state='UNCERTAIN')
+          AND (notice_key NOT LIKE 'rejected:%' OR ${currentWarningSource})`)
+        .bind(row.notice_key, config.campaignId, claim, config.campaignId, config.campaignId).run();
+      // STOP, silent policy, a sibling attempt, or any other failed admission keeps this intent held.
       await db.prepare(`UPDATE notices SET state='PENDING',publication_hold=1,claim_token=NULL,claimed_at=NULL
-        WHERE notice_key=? AND state='SENDING' AND claim_token=?`).bind(row.notice_key, claim).run();
+        WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
+        .bind(row.notice_key, config.campaignId, claim).run();
       continue;
     }
-    // All administrative outbox producers use these namespaces, including operator alerts.
-    // 1.x authority is the executing Worker's config, not a DB grant: old envs require drain.
-    // Recheck after the last awaited read. An already authorized API request cannot be revoked.
-    if (/^(?:ui|admin|alert):/.test(row.notice_key) && !config.adminIds.includes(notice.chat_id)) {
+    // Worker config is immutable in production, but recheck immediately before fetch as a
+    // fail-closed guard for an authorization revocation in the same test/runtime invocation.
+    if (adminNotice && !config.adminIds.includes(notice.chat_id)) {
       await db.batch([
         db.prepare(`INSERT INTO operational_events(event_key,campaign_id,kind,source_chat_id,detail,created_at)
           SELECT ?,campaign_id,'NOTICE_AUTH_DENIED',chat_id,?,? FROM notices
           WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
-          .bind(`notice-auth-denied:${claim}`, JSON.stringify({ noticeKey: row.notice_key, reason: "ADMIN_ACCESS_REVOKED" }),
+          .bind(`notice-auth-denied:${claim}`, JSON.stringify({ noticeKey: row.notice_key, reason: "ADMIN_ACCESS_REVOKED", attemptId }),
             now, row.notice_key, config.campaignId, claim),
         db.prepare(`UPDATE notices SET state='FAILED_KNOWN',last_error='Administrator access revoked before notice delivery',
           sent_message_id=NULL,claim_token=NULL,claimed_at=NULL
           WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
           .bind(row.notice_key, config.campaignId, claim),
+        db.prepare(`UPDATE telegram_outbound_attempts SET state='FAILED_KNOWN',completed_at=?,result_code='NOTICE_AUTH_DENIED'
+            ,transport_state='FINISHED'
+            WHERE attempt_id=? AND campaign_id=? AND state='UNCERTAIN' AND completed_at IS NULL`)
+          .bind(now, attemptId, config.campaignId),
       ]);
       continue;
     }
-    const result = await sendTelegramMessage(token, notice.chat_id, notice.body, notice.reply_message_id ?? undefined,
-      notice.reply_markup ? JSON.parse(notice.reply_markup) as ReplyMarkup : undefined);
-    await db.prepare(`UPDATE notices SET state=?,sent_message_id=?,last_error=?
-      WHERE notice_key=? AND state='SENDING' AND claim_token=?`)
-      .bind(result.state, result.state === "SENT" ? result.messageId : null, result.state === "SENT" ? null : result.error,
-        row.notice_key, claim).run();
+    const result = await sendAdmittedCampaignTelegramMessage(db, config, token, descriptor, attemptId,
+      notice.chat_id, notice.body, notice.reply_message_id ?? undefined,
+      notice.reply_markup ? JSON.parse(notice.reply_markup) as ReplyMarkup : undefined, send);
+    if (result.state === "BLOCKED") {
+      await db.prepare(`UPDATE notices SET state='PENDING',publication_hold=1,claim_token=NULL,claimed_at=NULL
+        WHERE notice_key=? AND campaign_id=? AND state='SENDING' AND claim_token=?`)
+        .bind(row.notice_key, config.campaignId, claim).run();
+      continue;
+    }
   }
 }
 
@@ -121,9 +214,10 @@ export async function notifyOperators(db: D1Database, config: Config, now = Date
       body: `Бот потерял доступ или право отправки в чате ${row.chat_id} (статус ${row.status}). Восстановите доступ и выполните сверку сообщений за период возможного пропуска.` })),
   ];
   const writes = incidents.flatMap(incident => config.adminIds.map(adminId =>
-    db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,body,created_at)
-      VALUES(?,?,?,?,?) ON CONFLICT(notice_key) DO NOTHING`)
-      .bind(`alert:${adminId}:${incident.key}`, config.campaignId, adminId, incident.body, now)));
+    db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,body,created_at,publication_hold)
+      SELECT ?,?,?,?, ?,CASE WHEN NOT EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN') THEN 1 ELSE 0 END
+      ON CONFLICT(notice_key) DO NOTHING`)
+      .bind(`alert:${adminId}:${incident.key}`, config.campaignId, adminId, incident.body, now, config.campaignId)));
   if (writes.length) await db.batch(writes);
 }
 
@@ -135,10 +229,37 @@ export async function handleAdmin(db: D1Database, config: Config, message: Teleg
   const actorId = message.from.id;
   const words = (message.text ?? "").trim().split(/\s+/);
   const command = words[0]?.split("@")[0] ?? "";
+  // Emergency fence controls deliberately have no Telegram reply. /outbound_stop itself
+  // must not enqueue a confirmation behind the stop it just committed.
+  if (command === "/outbound_stop") {
+    await stopOutbound(db, config.campaignId, actorId, key, now);
+    return true;
+  }
+  if (command === "/outbound_reopen") {
+    const signedEvidence = words.length === 2 ? words[1]! : "";
+    await reopenOutbound(db, config, actorId, key, signedEvidence, now);
+    return true;
+  }
+  if (command === "/outbound_resolve") {
+    if (words.length === 2) await resolveOutboundAttempt(db, config, actorId, key, words[1]!, now);
+    return true;
+  }
+  if (command === "/outbound_invocation_resolve") {
+    if (words.length === 2) await resolveOutboundInvocation(db, config, actorId, key, words[1]!, now);
+    return true;
+  }
   if (["/silent", "/reconcile", "/report_sent", "/report_retry", "/notice_sent", "/notice_retry"].includes(command)) {
     const recovery = await db.prepare("SELECT restored_at FROM recovery_state WHERE campaign_id=?")
       .bind(config.campaignId).first<{ restored_at: number }>();
-    if (recovery && message.date * 1000 <= recovery.restored_at) {
+    // The recovery rule applies to commands without a previously recorded decision;
+    // a decided report command keeps its saved outcome on redelivery.
+    const decided = recovery && (command === "/report_sent" || command === "/report_retry")
+      ? await db.prepare(`SELECT 1 FROM report_resolutions WHERE idempotency_key=?
+        UNION ALL SELECT 1 FROM operational_events WHERE event_key=? AND kind IN ('HELD_REPORT_RELEASE','REPORT_RESOLUTION_DENIED')
+        UNION ALL SELECT 1 FROM notices WHERE notice_key='admin:'||?`)
+        .bind(key, key, key).first()
+      : null;
+    if (recovery && !decided && message.date * 1000 <= recovery.restored_at) {
       await db.prepare(`INSERT INTO operational_events(event_key,campaign_id,kind,actor_id,source_chat_id,message_id,detail,created_at)
         VALUES(?,?,'STALE_RECOVERY_COMMAND',?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`)
         .bind(key, config.campaignId, actorId, message.chat.id, message.message_id,
@@ -233,8 +354,8 @@ export async function handleAdmin(db: D1Database, config: Config, message: Teleg
       if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || !reason || reason.length > 1000
         || (sentId !== undefined && (!Number.isSafeInteger(sentId) || sentId <= 0))) reply = "Нужны день, корректный ID публикации (для report_sent) и причина после ручной проверки чата.";
       else {
-        const result = await resolveReport(db, config, { day, action: command === "/report_sent" ? "confirm_sent" : "retry", messageId: sentId, adminId: actorId, reason, idempotencyKey: key }, now);
-        reply = result ? `Решение по отчёту за ${day} сохранено: ${sentId === undefined ? "разрешена одна отправка" : "подтверждена публикация " + sentId}. Причина: ${reason}` : "Нет изменения: проверьте /reports. Во время тишины повтор не разрешается; SENT и отправляющийся отчёт не повторяются.";
+        const decision = await decideReport(db, config, { day, action: command === "/report_sent" ? "confirm_sent" : "retry", messageId: sentId, adminId: actorId, reason, idempotencyKey: key }, now);
+        reply = decision && decision.outcome !== "denied" ? `Решение по отчёту за ${day} сохранено: ${sentId === undefined ? "разрешена одна отправка" : "подтверждена публикация " + sentId}. Причина: ${reason}` : "Нет изменения: проверьте /reports. Во время тишины повтор не разрешается; SENT и отправляющийся отчёт не повторяются.";
       }
     } else if (command === "/notices") {
       const result = await db.prepare(`SELECT notice_key,chat_id,state,publication_hold,last_error FROM notices WHERE campaign_id=?
@@ -246,17 +367,66 @@ export async function handleAdmin(db: D1Database, config: Config, message: Teleg
       const reason = words.slice(command === "/notice_sent" ? 3 : 2).join(" ");
       if (!noticeKey || !reason || reason.length > 1000 || (sentId !== null && (!Number.isSafeInteger(sentId) || sentId <= 0))) reply = "Укажите ключ уведомления, ID публикации для notice_sent и причину решения.";
       else {
-        const result = await db.batch([
-          db.prepare(`UPDATE notices SET state=?,sent_message_id=?,resolved_by=?,resolved_at=?,resolution_reason=?,claim_token=NULL,publication_hold=0
-            WHERE notice_key=? AND campaign_id=? AND (state IN ('FAILED_KNOWN','UNCERTAIN') OR (? IS NULL AND state='PENDING' AND publication_hold=1))
-            AND (? IS NOT NULL OR chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1))
-            AND NOT EXISTS(SELECT 1 FROM operational_events WHERE event_key=?) RETURNING state`)
-            .bind(sentId === null ? "PENDING" : "SENT", sentId, actorId, now, reason, noticeKey, config.campaignId, sentId, sentId, config.campaignId, key),
+        const resolutionState = sentId === null ? "FAILED_KNOWN" : "SENT";
+        await db.batch([
+          db.prepare(`INSERT INTO outbound_manual_decisions
+            (decision_id,campaign_id,operation,business_key,attempt_id,generation,actor_id,outcome,telegram_message_id,created_at)
+            SELECT ?,n.campaign_id,'NOTICE',n.notice_key,
+              (SELECT a.attempt_id FROM telegram_outbound_attempts a JOIN telegram_outbound_invocations i
+                ON i.invocation_id=a.invocation_id WHERE a.campaign_id=n.campaign_id AND a.operation='NOTICE'
+                  AND a.business_key=n.notice_key AND a.state='UNCERTAIN' AND a.completed_at IS NOT NULL AND i.state<>'OPEN'
+                ORDER BY a.admitted_at DESC LIMIT 1),
+              COALESCE((SELECT a.gate_generation FROM telegram_outbound_attempts a JOIN telegram_outbound_invocations i
+                ON i.invocation_id=a.invocation_id WHERE a.campaign_id=n.campaign_id AND a.operation='NOTICE'
+                  AND a.business_key=n.notice_key AND a.state='UNCERTAIN' AND a.completed_at IS NOT NULL AND i.state<>'OPEN'
+                ORDER BY a.admitted_at DESC LIMIT 1),c.generation),?,?,?,?
+            FROM notices n JOIN campaign_outbound_control c ON c.campaign_id=n.campaign_id
+            WHERE n.notice_key=? AND n.campaign_id=?
+              AND (n.state IN ('FAILED_KNOWN','UNCERTAIN') OR (? IS NULL AND n.state='PENDING' AND n.publication_hold=1))
+              AND (? IS NOT NULL OR n.chat_id>0 OR NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=n.campaign_id AND silent=1))
+              AND NOT EXISTS(SELECT 1 FROM telegram_outbound_attempts a JOIN telegram_outbound_invocations i
+                ON i.invocation_id=a.invocation_id WHERE a.campaign_id=n.campaign_id AND a.operation='NOTICE'
+                  AND a.business_key=n.notice_key AND (a.completed_at IS NULL OR i.state='OPEN'))
+              AND NOT EXISTS(SELECT 1 FROM operational_events WHERE event_key=?)
+            ON CONFLICT(decision_id) DO NOTHING`)
+            .bind(key, actorId, resolutionState, sentId, now, noticeKey, config.campaignId, sentId, sentId, key),
+          db.prepare(`UPDATE notices SET state=?,sent_message_id=?,last_error=?,claim_token=NULL,claimed_at=NULL,
+              resolved_by=?,resolved_at=?,resolution_reason=?,
+              publication_hold=CASE WHEN EXISTS(SELECT 1 FROM campaign_outbound_control c
+                WHERE c.campaign_id=notices.campaign_id AND c.state='STOPPED') THEN 1 ELSE 0 END
+            WHERE notice_key=? AND campaign_id=?
+              AND (state IN ('FAILED_KNOWN','UNCERTAIN') OR (? IS NULL AND state='PENDING' AND publication_hold=1))
+              AND NOT EXISTS(SELECT 1 FROM operational_events WHERE event_key=?)
+              AND EXISTS(SELECT 1 FROM outbound_manual_decisions d WHERE d.decision_id=? AND d.campaign_id=notices.campaign_id
+                AND d.operation='NOTICE' AND d.business_key=notices.notice_key)`)
+            .bind(sentId === null ? "PENDING" : "SENT", sentId, sentId === null ? "Operator authorized one new attempt" : null,
+              actorId, now, reason, noticeKey, config.campaignId, sentId, key, key),
           db.prepare(`INSERT INTO operational_events(event_key,campaign_id,kind,actor_id,source_chat_id,detail,created_at)
-            VALUES(?,?,'NOTICE_RESOLUTION',?,?,?,?) ON CONFLICT(event_key) DO NOTHING`)
-            .bind(key, config.campaignId, actorId, message.chat.id, JSON.stringify({ noticeKey, sentId, reason }), now),
+            SELECT ?,?,'NOTICE_RESOLUTION',?,?,?,? WHERE EXISTS(SELECT 1 FROM outbound_manual_decisions
+              WHERE decision_id=? AND campaign_id=? AND operation='NOTICE' AND business_key=?)
+              AND NOT EXISTS(SELECT 1 FROM operational_events WHERE event_key=?)
+            ON CONFLICT(event_key) DO NOTHING`)
+            .bind(key, config.campaignId, actorId, message.chat.id, JSON.stringify({ noticeKey, sentId, reason }), now,
+              key, config.campaignId, noticeKey, key),
+          db.prepare(`UPDATE telegram_outbound_attempts SET state=?,transport_state='RECONCILED',completed_at=?,
+              telegram_message_id=?,result_code=?,resolution_event_key=?,resolved_by=?,resolved_at=?,resolution_reason=?
+            WHERE attempt_id=(SELECT attempt_id FROM outbound_manual_decisions WHERE decision_id=? AND attempt_id IS NOT NULL)
+              AND state='UNCERTAIN' AND transport_state='FINISHED' AND completed_at IS NOT NULL
+              AND EXISTS(SELECT 1 FROM telegram_outbound_invocations i WHERE i.invocation_id=telegram_outbound_attempts.invocation_id AND i.state<>'OPEN')
+              AND EXISTS(SELECT 1 FROM operational_events e WHERE e.event_key=? AND e.kind='NOTICE_RESOLUTION')`)
+            .bind(resolutionState, now, sentId, sentId === null ? "ADMIN_CONFIRMED_NOT_SENT" : "ADMIN_CONFIRMED_SENT",
+              key, actorId, now, reason, key, key),
+          db.prepare(`INSERT INTO campaign_outbound_events(event_id,campaign_id,action,generation,actor_id,detail,created_at)
+            SELECT ?,c.campaign_id,'ATTEMPT_RECONCILED',c.generation,?,?,? FROM campaign_outbound_control c
+            JOIN telegram_outbound_attempts a ON a.campaign_id=c.campaign_id AND a.resolution_event_key=?
+              AND a.transport_state='RECONCILED'
+            ON CONFLICT(event_id) DO NOTHING`)
+            .bind(`outbound-notice-resolution:${key}`, actorId,
+              JSON.stringify({ source: "NOTICE_RESOLUTION", eventKey: key, noticeKey, state: resolutionState, sentId }), now, key),
         ]);
-        reply = result[0]?.results.length ? "Решение по уведомлению сохранено." : "Нет изменения: уведомление не найдено, уже разрешено, команда повторяется или включена тишина. Проверьте /notices и /silent status.";
+        const saved = await db.prepare(`SELECT outcome FROM outbound_manual_decisions WHERE decision_id=? AND campaign_id=?
+          AND operation='NOTICE' AND business_key=?`).bind(key, config.campaignId, noticeKey).first<{ outcome: string }>();
+        reply = saved ? "Решение по уведомлению сохранено." : "Нет изменения: уведомление не найдено, уже разрешено или отправка ещё выполняется. Проверьте /notices и /silent status.";
       }
     } else if (command === "/recovery" || command === "/reconcile") {
       const backupAt = command === "/recovery" ? Date.parse(words[1] ?? "") : null;

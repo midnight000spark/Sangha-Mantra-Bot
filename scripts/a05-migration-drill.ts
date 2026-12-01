@@ -91,7 +91,8 @@ try {
   const fresh = await target("fresh");
   for (let n = 1; n <= 9; n++) await install(fresh, n);
   await apply(fresh);
-  assert.equal((await query(fresh, "SELECT * FROM d1_migrations")).length, 9);
+  const freshLedger = await query(fresh, "SELECT * FROM d1_migrations ORDER BY id");
+  assert.equal(freshLedger.length, 9);
   assert.deepEqual(await query(fresh, "SELECT * FROM automatic_intake_boundaries"), []);
 
   const old = await target("old6");
@@ -142,7 +143,7 @@ try {
   await cli(old, ["migrations", "apply", "DB"], true);
   assert.deepEqual(await capture(old), original);
   assert.equal((await query(old, "SELECT * FROM d1_migrations")).length, 6);
-  const result = { result: "PASS", scope: "LOCAL_SYNTHETIC_WRANGLER_D1_WORKERD", freshMigrations: files,
+  const result = { result: "PASS", scope: "LOCAL_SYNTHETIC_WRANGLER_D1_WORKERD", freshMigrations: freshLedger.map(row => row.name),
     restoredFromSchema: "0006", authenticatedArchiveVerified: true, backupSqlSha256: backup.sqlSha256,
     originalLedgerSha256: sha(Object.fromEntries(["contributions", "event_log", "admin_adjustments"].map(k => [k, original[k]]))),
     restoredLedgerSha256: sha(Object.fromEntries(["contributions", "event_log", "admin_adjustments"].map(k => [k, before[k]]))),

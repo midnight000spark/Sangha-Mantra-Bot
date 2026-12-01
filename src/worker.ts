@@ -1,13 +1,20 @@
 import { isTestSender } from "./test-sender";
 import { telegramEnvelopeSummary } from "./diagnostics";
-import { silenceState } from "./controls";
+import { health } from "./health";
 import { getConfig, initialize } from "./config";
-import { ingest, totals } from "./core";
+import { ingest } from "./core";
 import { deliverNotices, enqueueNotice, handleAdmin, notifyOperators } from "./admin";
 import { eventKey, parseAmount } from "./parser";
 import { runReports } from "./reports";
 import { handleAdminDialog } from "./admin-dialog";
-import { answerTelegramCallback, parseTelegramUpdate } from "./telegram";
+import {
+  answerCampaignTelegramCallback,
+  beginOutboundInvocation,
+  correlateOutboundInvocation,
+  finishOutboundInvocation,
+  OutboundInvocationTracker,
+} from "./outbound";
+import { parseTelegramUpdate } from "./telegram";
 import type { Env } from "./types";
 
 const maxBodyBytes = 65_536;
@@ -16,41 +23,21 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
     if (path !== "/webhook" && path !== "/health") return new Response("Not found", { status: 404 });
+    const headers = path === "/health" ? { "Cache-Control": "no-store" } : undefined;
     if (!env.WEBHOOK_SECRET || request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
-      return new Response("Unauthorized", { status: 401 });
+      return new Response("Unauthorized", { status: 401, headers });
     }
     if ((path === "/webhook" && request.method !== "POST") || (path === "/health" && request.method !== "GET")) {
-      return new Response("Method not allowed", { status: 405 });
+      return new Response("Method not allowed", { status: 405, headers });
     }
+    if (path === "/health") return health(env);
+    let tracker: OutboundInvocationTracker | null = null;
+    let handlerError = false;
     try {
       const config = getConfig(env);
       await initialize(env.DB, config);
-      if (path === "/health") {
-        const [summary, recovery, reports, notices, heartbeat, reviews, membership, silence, missingBoundaries] = await Promise.all([
-          totals(env.DB, config.campaignId),
-          env.DB.prepare("SELECT restored_at,backup_at FROM recovery_state WHERE campaign_id=? AND reconciled_at IS NULL").bind(config.campaignId).first(),
-          env.DB.prepare("SELECT COUNT(*) AS count FROM daily_reports WHERE campaign_id=? AND status IN ('UNCERTAIN','FAILED_KNOWN')").bind(config.campaignId).first<{ count: number }>(),
-          env.DB.prepare("SELECT COUNT(*) AS count FROM notices WHERE campaign_id=? AND state IN ('UNCERTAIN','FAILED_KNOWN')").bind(config.campaignId).first<{ count: number }>(),
-          env.DB.prepare("SELECT last_cron_at,last_webhook_at FROM system_heartbeat WHERE campaign_id=?").bind(config.campaignId).first<{ last_cron_at: number | null; last_webhook_at: number | null }>(),
-          env.DB.prepare("SELECT COUNT(*) AS count FROM contributions WHERE campaign_id=? AND source_state='REVIEW' AND override_amount IS NULL").bind(config.campaignId).first<{ count: number }>(),
-          env.DB.prepare(`SELECT chat_id,status,can_send_messages FROM bot_membership m WHERE campaign_id=?
-            AND NOT EXISTS(SELECT 1 FROM operational_events e WHERE e.campaign_id=m.campaign_id
-              AND e.kind='CHAT_MIGRATION' AND json_extract(e.detail,'$.oldId')=m.chat_id)`)
-            .bind(config.campaignId).all<{chat_id:number;status:string;can_send_messages:number|null}>(),
-          silenceState(env.DB, config.campaignId),
-          env.DB.prepare(`SELECT a.chat_id FROM chat_aliases a WHERE a.campaign_id=?
-            AND NOT EXISTS(SELECT 1 FROM automatic_intake_boundaries b WHERE b.campaign_id=a.campaign_id AND b.chat_id=a.chat_id)`)
-            .bind(config.campaignId).all<{chat_id:number}>(),
-        ]);
-        const missingAccess = membership.results.filter(row => ["left", "kicked"].includes(row.status) || row.can_send_messages === 0);
-        return Response.json({
-          status: recovery || reports?.count || notices?.count || reviews?.count || missingAccess.length || missingBoundaries.results.length ? "degraded" : "ok",
-          campaign: config.campaignId, total: summary, silent: Boolean(silence.silent), missingIntakeBoundaries: missingBoundaries.results, unresolvedReports: reports?.count ?? 0,
-          unresolvedNotices: notices?.count ?? 0, reviews: reviews?.count ?? 0,
-          recoveryPending: recovery !== null, recovery, missingAccess,
-          lastCronAt: heartbeat?.last_cron_at ?? null, lastEventAt: heartbeat?.last_webhook_at ?? null,
-        }, { headers: { "Cache-Control": "no-store" } });
-      }
+      const invocation = await beginOutboundInvocation(env.DB, config, "WEBHOOK");
+      tracker = new OutboundInvocationTracker(env.DB, invocation);
       const declaredLength = Number(request.headers.get("Content-Length") ?? "0");
       if (declaredLength > maxBodyBytes) return new Response("Payload too large", { status: 413 });
       const reader = request.body?.getReader();
@@ -85,6 +72,7 @@ export default {
       }
       if (!update) return new Response("Invalid Telegram update", { status: 400 });
       const key = await eventKey(update);
+      await correlateOutboundInvocation(env.DB, invocation, key, update.update_id);
       const now = Date.now();
       const message = update.message ?? update.edited_message;
       // TEST-only receipt of the allowlisted bot's real Telegram envelope. No human payloads.
@@ -100,12 +88,12 @@ export default {
       if (update.callback_query) {
         const callback = update.callback_query;
         // Callback id is stable even if a delivery wrapper changes; never key a correction by update_id.
-        handled = await handleAdminDialog(env.DB, config, { callback }, `callback:${callback.id}`, now, env.BOT_TOKEN);
+        handled = await handleAdminDialog(env.DB, config, { callback }, `callback:${callback.id}`, now, env.BOT_TOKEN, invocation);
         noticesQueued = handled;
-        ctx.waitUntil(answerTelegramCallback(env.BOT_TOKEN, callback.id));
+        tracker.defer(answerCampaignTelegramCallback(env.DB, config, env.BOT_TOKEN, callback.id, invocation), ctx);
       }
       if (message && !update.edited_message) {
-        handled = await handleAdminDialog(env.DB, config, { message }, key, now, env.BOT_TOKEN);
+        handled = await handleAdminDialog(env.DB, config, { message }, key, now, env.BOT_TOKEN, invocation);
         if (!handled) handled = await handleAdmin(env.DB, config, message, key, now);
         noticesQueued = handled;
       }
@@ -189,22 +177,41 @@ export default {
       await env.DB.prepare(`INSERT INTO system_heartbeat(campaign_id,last_webhook_at) VALUES(?,?)
         ON CONFLICT(campaign_id) DO UPDATE SET last_webhook_at=excluded.last_webhook_at`).bind(config.campaignId, now).run();
       // All accepted input and outgoing notices are committed before acknowledging Telegram.
-      if (noticesQueued) ctx.waitUntil(deliverNotices(env.DB, config, env.BOT_TOKEN));
+      if (noticesQueued) tracker.defer(deliverNotices(env.DB, config, env.BOT_TOKEN, Date.now(), undefined, invocation), ctx);
       return new Response("OK");
     } catch {
+      handlerError = true;
       // Do not leak payloads, secret headers or token-bearing network error URLs.
       console.error("Webhook or health operation failed; inspect D1/configuration and retry");
       return new Response("Temporarily unavailable", { status: 503 });
+    } finally {
+      if (tracker) {
+        try { await tracker.finishHandler(handlerError); }
+        catch { /* An incomplete lifecycle remains durable and blocks reopen. */ }
+      }
     }
   },
 
-  async scheduled(_event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledController, env: Env, _ctx: ExecutionContext): Promise<void> {
     const config = getConfig(env);
     await initialize(env.DB, config);
-    await runReports(env.DB, config, env.BOT_TOKEN);
-    await notifyOperators(env.DB, config);
-    await deliverNotices(env.DB, config, env.BOT_TOKEN);
-    await env.DB.prepare(`INSERT INTO system_heartbeat(campaign_id,last_cron_at) VALUES(?,?)
-      ON CONFLICT(campaign_id) DO UPDATE SET last_cron_at=excluded.last_cron_at`).bind(config.campaignId, Date.now()).run();
+    const invocation = await beginOutboundInvocation(env.DB, config, "SCHEDULED", undefined, Date.now(),
+      `scheduled:${event.scheduledTime}:${event.cron}`, null);
+    let handlerError = false;
+    try {
+      await runReports(env.DB, config, env.BOT_TOKEN, Date.now(), undefined, invocation);
+      await notifyOperators(env.DB, config);
+      await deliverNotices(env.DB, config, env.BOT_TOKEN, Date.now(), undefined, invocation);
+    } catch (error) {
+      handlerError = true;
+      throw error;
+    } finally {
+      try {
+        const heartbeat = handlerError ? [] : [env.DB.prepare(`INSERT INTO system_heartbeat(campaign_id,last_cron_at) VALUES(?,?)
+          ON CONFLICT(campaign_id) DO UPDATE SET last_cron_at=excluded.last_cron_at`).bind(config.campaignId, Date.now())];
+        await finishOutboundInvocation(env.DB, invocation, Date.now(), handlerError, false, heartbeat);
+      }
+      catch { /* An incomplete lifecycle remains durable and blocks reopen. */ }
+    }
   },
 } satisfies ExportedHandler<Env>;

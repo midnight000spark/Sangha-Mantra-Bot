@@ -1,7 +1,8 @@
 import { stateText } from "./admin-text";
 import { isTestSender } from "./test-sender";
 import { adjustmentStatements, inspect } from "./core";
-import { resolveTelegramGroup, type ReplyMarkup, type TelegramCallback, type TelegramMessage } from "./telegram";
+import { beginOutboundInvocation, finishOutboundInvocation, resolveCampaignTelegramGroup, type OutboundInvocation } from "./outbound";
+import { type ReplyMarkup, type TelegramCallback, type TelegramMessage } from "./telegram";
 import type { Config, Contribution } from "./types";
 
 const lifetime = 30 * 60_000;
@@ -70,12 +71,14 @@ async function commit(ctx: Context, action: string, body: string, options: {
       .bind(ctx.key, nonce, ctx.config.campaignId, ctx.actor, ctx.chat, options.session ?? null, action,
         ...guard.values, JSON.stringify(options.detail ?? {}), ctx.now),
     ...(options.mutations?.(gate) ?? []),
-    ctx.db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,reply_message_id,body,reply_markup,created_at)
+    ctx.db.prepare(`INSERT INTO notices(notice_key,campaign_id,chat_id,reply_message_id,body,reply_markup,created_at,publication_hold)
       SELECT ?,?,?,?,CASE WHEN outcome='APPLIED' THEN ? ELSE ? END,
-        CASE WHEN outcome='APPLIED' THEN ? ELSE NULL END,? FROM admin_ui_events
+        CASE WHEN outcome='APPLIED' THEN ? ELSE NULL END,?,
+        CASE WHEN NOT EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN') THEN 1 ELSE 0 END
+      FROM admin_ui_events
       WHERE event_key=? AND nonce=? ON CONFLICT(notice_key) DO NOTHING`)
       .bind(`ui:${ctx.key}`, ctx.config.campaignId, ctx.chat, ctx.replyId ?? null, body.slice(0, 4000), expired,
-        options.markup ? JSON.stringify(options.markup) : null, ctx.now, ctx.key, nonce),
+        options.markup ? JSON.stringify(options.markup) : null, ctx.now, ctx.config.campaignId, ctx.key, nonce),
   ]);
 }
 
@@ -152,7 +155,7 @@ async function receiveValue(ctx: Context, message: TelegramMessage, session: Ses
 }
 
 export async function handleAdminDialog(db: D1Database, config: Config, input: { message?: TelegramMessage; callback?: TelegramCallback },
-  key: string, now: number, token: string): Promise<boolean> {
+  key: string, now: number, token: string, invocation?: OutboundInvocation): Promise<boolean> {
   const { message, callback } = input;
   const from = message?.from ?? callback?.from;
   const chat = message?.chat ?? callback?.message?.chat;
@@ -211,7 +214,15 @@ export async function handleAdminDialog(db: D1Database, config: Config, input: {
   if (text.startsWith("/")) return false;
   const link = parseMessageLink(text);
   if (link) {
-    const chatId = link.chatId ?? await resolveTelegramGroup(token, link.username!);
+    let chatId = link.chatId;
+    if (chatId === undefined) {
+      const localInvocation = invocation ? null : await beginOutboundInvocation(db, config, "LOCAL");
+      try {
+        chatId = (await resolveCampaignTelegramGroup(db, config, token, link.username!, invocation ?? localInvocation!)) ?? undefined;
+      } finally {
+        if (localInvocation) await finishOutboundInvocation(db, localInvocation);
+      }
+    }
     const alias = chatId === null ? null : await db.prepare("SELECT 1 FROM chat_aliases WHERE chat_id=? AND campaign_id=?")
       .bind(chatId, config.campaignId).first();
     if (!alias) await commit(ctx, "INVALID_CHAT", "Ссылка не подтверждена как сообщение разрешённой группы. Проверьте ссылку или используйте /recent.");

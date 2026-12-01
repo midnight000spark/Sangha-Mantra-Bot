@@ -24,6 +24,74 @@ async function executeSql(db: D1Database, source: string) {
   }
   if (sql.trim()) throw Error("Unconsumed test SQL");
 }
+
+// Restore-only splitter. Semicolons in literals/comments and trigger programs
+// are not boundaries; CASE ... END inside a trigger is nested too.
+function restoreStatements(source: string): string[] {
+  const statements: string[] = [];
+  let start = 0, word = "", depth = 0;
+  let quote = "", comment = "";
+  let tokens: string[] = [];
+  let trigger = false;
+  const token = () => {
+    if (!word) return;
+    const value = word.toUpperCase();
+    tokens.push(value);
+    if (tokens[0] === "CREATE" && value === "TRIGGER") trigger = true;
+    if (trigger && (value === "BEGIN" || value === "CASE")) depth++;
+    if (trigger && value === "END") depth--;
+    word = "";
+  };
+  for (let i = 0; i < source.length; i++) {
+    const char = source[i]!, next = source[i + 1];
+    if (comment) {
+      if (comment === "--" && char === "\n") comment = "";
+      else if (comment === "/*" && char === "*" && next === "/") { comment = ""; i++; }
+      continue;
+    }
+    if (quote) {
+      if (char === quote) {
+        if (next === quote && quote !== "]") i++;
+        else quote = "";
+      }
+      continue;
+    }
+    if ((char === "-" && next === "-") || (char === "/" && next === "*")) {
+      token(); comment = char + next; i++; continue;
+    }
+    if (char === "'" || char === '"' || char === "`" || char === "[") {
+      token(); quote = char === "[" ? "]" : char; continue;
+    }
+    if (/[A-Za-z0-9_]/.test(char)) { word += char; continue; }
+    token();
+    if (char === ";" && (!trigger || depth === 0)) {
+      if (["BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "END"].includes(tokens[0] ?? "")) {
+        throw Error("Top-level transaction in D1 artifact");
+      }
+      if (tokens.length) statements.push(source.slice(start, i + 1).trim());
+      start = i + 1; tokens = []; trigger = false;
+    }
+  }
+  token();
+  if (tokens.length || quote || comment === "/*" || depth) throw Error("Incomplete restore SQL");
+  return statements;
+}
+
+async function importRestoreBatch(db: D1Database, sql: string) {
+  const statements = restoreStatements(sql);
+  if (statements.some(statement => /^\s*(?:BEGIN|COMMIT|ROLLBACK)\b/i.test(statement))) throw Error("Top-level transaction in D1 artifact");
+  return db.batch(statements.map(statement => db.prepare(statement)));
+}
+
+test("restore-only splitter preserves complete trigger programs and quoted semicolons", () => {
+  const trigger = `CREATE TRIGGER "quoted;trigger" BEFORE INSERT ON samples BEGIN
+    SELECT CASE WHEN NEW.value='a;''b' THEN RAISE(ABORT,'denied;value') END;
+    /* internal ; */ SELECT 1; END;`;
+  expect(restoreStatements(`-- header ;\nCREATE TABLE samples(value TEXT);\n${trigger}\n-- trailing`)).toEqual([
+    "-- header ;\nCREATE TABLE samples(value TEXT);", trigger,
+  ]);
+  expect(() => restoreStatements("-- header\nBEGIN IMMEDIATE;")).toThrow("Top-level transaction");
+});
 async function openRuntime(compiled = false, migrate = true) {
   const sends: unknown[] = [];
   const build = compiled ? await Bun.build({ entrypoints: ["tests/notice-source-worker.ts"], target: "browser", format: "esm" }) : null;
@@ -101,12 +169,19 @@ async function exportFixture(db: D1Database) {
 
 test("A04 authenticated backup restore: boundary, import14950, zero32/38, uncorrected35 and audit survive D1 reimport/replay", async () => {
   const source = await openRuntime(); const recovered = await openRuntime(false, false);
+  const failedImport = await openRuntime(false, false);
   const directory = await mkdtemp(join(tmpdir(), "a04-boundary-restore-"));
   const previousKey = process.env.BACKUP_KEY_BASE64;
   process.env.BACKUP_KEY_BASE64 = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");
   try {
     const db = source.db;
     await initialize(db, config); await installBoundary(db, 1); await importContribution(db, config, openingImport);
+    await db.prepare(`INSERT INTO telegram_outbound_invocations(invocation_id,campaign_id,trigger_kind,generation,state,outcome,started_at)
+      SELECT 'restore-old-invocation',campaign_id,'LOCAL',generation,'OPEN','OPEN',1 FROM campaign_outbound_control WHERE campaign_id=?`)
+      .bind(config.campaignId).run();
+    await db.prepare(`INSERT INTO telegram_outbound_attempts(attempt_id,campaign_id,operation,business_key,invocation_id,gate_generation,state,transport_state,admitted_at)
+      SELECT 'restore-old-admitted',campaign_id,'CALLBACK_ACK','restore-callback','restore-old-invocation',generation,'UNCERTAIN','ADMITTED',2
+      FROM campaign_outbound_control WHERE campaign_id=?`).bind(config.campaignId).run();
     for (const [id, amount] of [[32, 500], [35, 5000], [38, 2700]] as const) {
       await ingest(db, config, boundaryEvent(id, amount));
       if (id !== 35) await adjust(db, config, { ...openingImport, key: `prior-zero:${id}`, messageId: id, amount: 0 });
@@ -115,16 +190,43 @@ test("A04 authenticated backup restore: boundary, import14950, zero32/38, uncorr
     const before = async (d: D1Database, table: string) => (await d.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all()).results;
     const saved = Object.fromEntries(await Promise.all(["contributions", "event_log", "admin_adjustments", "automatic_intake_boundaries"].map(async t => [t, await before(db, t)])));
     const archive = join(directory, "fixture.mantra"), output = join(directory, "restored.sqlite"), sqlOutput = join(directory, "recovered.sql");
-    await packBackup(await exportFixture(db), "A04 synthetic D1 snapshot", new Date().toISOString(), archive);
+    const exportStartedAt = new Date().toISOString();
+    const exported = await exportFixture(db);
+    await packBackup(exported, "A04 synthetic D1 snapshot", exportStartedAt, archive);
     const receipt = await restoreBackup(archive, output, sqlOutput);
     expect(receipt.reportsPaused).toBe(true);
+    expect(receipt.outboundPolicy).toBe("STOPPED");
+    const expectedRows: Record<string, Record<string, unknown>[]> = {};
+    let expectedSchema: Record<string, unknown>[];
     const sqlite = new Database(output, { readonly: true });
     try {
       expect(sqlite.query("SELECT SUM(effective_amount) total FROM contributions").get()).toEqual({ total: 19950 });
       expect(sqlite.query("SELECT message_id,override_amount FROM contributions WHERE message_id IN (32,38) ORDER BY message_id").all())
         .toEqual([{ message_id: 32, override_amount: 0 }, { message_id: 38, override_amount: 0 }]);
+      expectedSchema = sqlite.query<Record<string, unknown>, []>("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name").all();
+      const tables = sqlite.query("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[];
+      for (const { name } of tables) expectedRows[name] = sqlite.query<Record<string, unknown>, []>(`SELECT * FROM "${name.replaceAll('"', '""')}" ORDER BY rowid`).all();
     } finally { sqlite.close(); }
-    await executeSql(recovered.db, await Bun.file(sqlOutput).text());
+    const recoveredSql = await Bun.file(sqlOutput).text();
+    expect(restoreStatements(recoveredSql).some(statement => /^\s*(?:BEGIN|COMMIT)\b/i.test(statement))).toBe(false);
+    await failedImport.db.prepare("CREATE TABLE destination_sentinel(value TEXT)").run();
+    await failedImport.db.prepare("INSERT INTO destination_sentinel VALUES('unchanged')").run();
+    const schemaSql = "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY type,name";
+    const failedSchema = (await failedImport.db.prepare(schemaSql).all()).results;
+    await expect(importRestoreBatch(failedImport.db, `${recoveredSql}\nINSERT INTO synthetic_late_import_failure VALUES(1);`))
+      .rejects.toThrow("synthetic_late_import_failure");
+    expect((await failedImport.db.prepare(schemaSql).all()).results).toEqual(failedSchema);
+    expect(await before(failedImport.db, "destination_sentinel")).toEqual([{ value: "unchanged" }]);
+    await importRestoreBatch(recovered.db, recoveredSql);
+    expect((await recovered.db.prepare(schemaSql).all()).results).toEqual(expectedSchema!);
+    for (const [table, rows] of Object.entries(expectedRows)) expect(await before(recovered.db, table)).toEqual(rows);
+    expect((await recovered.db.prepare("PRAGMA foreign_key_check").all()).results).toEqual([]);
+    expect(await recovered.db.prepare("SELECT state FROM campaign_outbound_control WHERE campaign_id=?").bind(config.campaignId).first("state")).toBe("STOPPED");
+    await expect(recovered.db.prepare("UPDATE telegram_outbound_attempts SET transport_state='HTTP_STARTED',transport_started_at=3 WHERE attempt_id='restore-old-admitted'").run())
+      .rejects.toThrow("Outbound attempt transition is invalid or unaudited");
+    await expect(recovered.db.prepare(`INSERT INTO telegram_outbound_attempts(attempt_id,campaign_id,operation,business_key,invocation_id,gate_generation,state,transport_state,admitted_at)
+      SELECT 'restore-new-attempt',campaign_id,'CALLBACK_ACK','new-callback','restore-old-invocation',generation,'UNCERTAIN','ADMITTED',3
+      FROM campaign_outbound_control WHERE campaign_id=?`).bind(config.campaignId).run()).rejects.toThrow("Outbound STOP or stale invocation");
     for (const table of Object.keys(saved)) expect(await before(recovered.db, table)).toEqual(saved[table]!);
     await initialize(recovered.db, config);
     await importContribution(recovered.db, config, openingImport);
@@ -139,6 +241,6 @@ test("A04 authenticated backup restore: boundary, import14950, zero32/38, uncorr
     await expect(ingest(recovered.db, config, boundaryEvent(1001, 108))).rejects.toThrow("not provisioned");
   } finally {
     if (previousKey === undefined) delete process.env.BACKUP_KEY_BASE64; else process.env.BACKUP_KEY_BASE64 = previousKey;
-    await Promise.all([source.close(), recovered.close()]); await rm(directory, { recursive: true, force: true });
+    await Promise.all([source.close(), recovered.close(), failedImport.close()]); await rm(directory, { recursive: true, force: true });
   }
 }, 30_000);

@@ -7,6 +7,11 @@ export type SendResult =
   | { state: "FAILED_KNOWN"; error: string; retryAfterSeconds?: number }
   | { state: "UNCERTAIN"; error: string };
 
+export type CallbackTransportResult =
+  | { state: "ACKED" }
+  | { state: "FAILED_KNOWN"; error: string }
+  | { state: "UNCERTAIN"; error: string };
+
 /** Each call is a single attempt. A lost response is never safe to retry blindly. */
 export async function sendTelegramMessage(
   token: string,
@@ -212,7 +217,7 @@ export function parseTelegramUpdate(value: unknown): TelegramUpdate | null {
 }
 
 /** Read-only resolution of a public message link; never fetch the user-supplied URL. */
-export async function resolveTelegramGroup(token: string, username: string): Promise<number | null> {
+export async function resolveTelegramGroupTransport(token: string, username: string): Promise<number | null> {
   try {
     const response = await fetch(`https://api.telegram.org/bot${token}/getChat`, {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -226,12 +231,23 @@ export async function resolveTelegramGroup(token: string, username: string): Pro
   } catch { return null; }
 }
 
-/** Best effort acknowledgement only; no ledger effects and no raw remote errors. */
-export async function answerTelegramCallback(token: string, id: string): Promise<void> {
+/** Low-level transport only. Runtime callers must use the D1-gated outbound wrapper. */
+export async function answerTelegramCallbackTransport(token: string, id: string): Promise<CallbackTransportResult> {
+  if (!token) return { state: "FAILED_KNOWN", error: "BOT_TOKEN is not configured" };
   try {
-    await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
+    const response = await fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ callback_query_id: id }), signal: AbortSignal.timeout(5_000),
     });
-  } catch { /* The committed dialog/outbox remains available even after an expired callback. */ }
+    const payload: unknown = await response.json();
+    if (response.ok && typeof payload === "object" && payload !== null && "ok" in payload && payload.ok === true) {
+      return { state: "ACKED" };
+    }
+    if (typeof payload === "object" && payload !== null && "ok" in payload && payload.ok === false
+      && "error_code" in payload && typeof payload.error_code === "number"
+      && payload.error_code >= 400 && payload.error_code < 500 && response.status < 500) {
+      return { state: "FAILED_KNOWN", error: `Telegram rejected callback acknowledgement (${payload.error_code})` };
+    }
+    return { state: "UNCERTAIN", error: "Telegram callback acknowledgement was not verified" };
+  } catch { return { state: "UNCERTAIN", error: "Telegram callback acknowledgement could not be verified" }; }
 }
