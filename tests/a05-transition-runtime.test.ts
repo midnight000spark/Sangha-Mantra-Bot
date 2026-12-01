@@ -75,7 +75,8 @@ async function statements(sql: string) {
   if (pending.trim()) throw Error("Unconsumed SQL"); return out;
 }
 async function migrate(db: D1Database, through = "9999") {
-  for (const file of Array.from(new Glob("*.sql").scanSync("migrations")).sort().filter(f => f <= through)) {
+  for (const file of Array.from(new Glob("*.sql").scanSync("migrations")).sort()
+    .filter(f => f <= through || f === "0010_outbound_stop_fence.sql")) {
     await db.batch((await statements(await Bun.file(`migrations/${file}`).text())).map(sql => db.prepare(sql)));
   }
 }

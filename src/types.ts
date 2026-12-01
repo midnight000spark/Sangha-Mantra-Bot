@@ -1,5 +1,6 @@
 export interface Env {
   TEST_INPUT_DIAGNOSTICS?: string;
+  OUTBOUND_EVIDENCE_PUBLIC_KEY?: string;
   TEST_SENDER_BOT_ID?: string;
   TEST_SENDER_CHAT_ID?: string;
   DB: D1Database;
@@ -22,6 +23,7 @@ export interface Env {
 export interface Config {
   testSender?: { botId: number; chatId: number };
   deployment?: { environment?: "test" | "production"; databaseId: string; botId: number; sourceChatIds: string; reportChatId: number };
+  outboundEvidencePublicKey?: string;
   campaignId: string;
   timezone: string;
   startDay: string;

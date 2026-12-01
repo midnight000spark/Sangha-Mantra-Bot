@@ -1,7 +1,7 @@
 import { Glob } from "bun";
 import { describe, expect, test, spyOn } from "bun:test";
 import { Miniflare, Response as RuntimeResponse } from "miniflare";
-import { initializeTestDb, seedIdentity, testConfig } from "./db";
+import { gateD1At, initializeTestDb, seedIdentity, testConfig } from "./db";
 import { noticeSourceCases } from "./notice-source-cases";
 import { deliverNotices, enqueueNotice, handleAdmin } from "../src/admin";
 import { ingest } from "../src/core";
@@ -29,7 +29,7 @@ async function openRuntime(compiled = false, throughMigration?: string, transpor
   try {
     const db = await runtime.getD1Database("DB") as unknown as D1Database;
     for (const file of Array.from(new Glob("*.sql").scanSync("migrations")).sort()) {
-      if (throughMigration && file > throughMigration) continue;
+      if (throughMigration && file > throughMigration && file !== "0010_outbound_stop_fence.sql") continue;
       let sql = "";
       for (const line of (await Bun.file(`migrations/${file}`).text()).split(/\r?\n/)) {
         sql += line + "\n";
@@ -323,31 +323,8 @@ test("F2 real D1: legacy unbound UNCERTAIN/SENT sibling blocks new bound revisio
   } finally { network.mockRestore(); await close(); }
 }, 30_000);
 
-/** One-shot pause before/after the first matching statement's .first(); deterministic SQL barriers. */
-function gateFirst(db: D1Database, pattern: string, afterRead: boolean, action: () => Promise<unknown>): D1Database {
-  let used = false;
-  return new Proxy(db, { get(target, prop) {
-    if (prop !== "prepare") { const value = Reflect.get(target, prop); return typeof value === "function" ? value.bind(target) : value; }
-    return (sql: string) => {
-      const original = target.prepare(sql);
-      if (!sql.includes(pattern)) return original;
-      const wrap = (statement: D1PreparedStatement): D1PreparedStatement => new Proxy(statement, { get(s, p) {
-        if (p === "bind") return (...values: unknown[]) => wrap(s.bind(...values as never[]));
-        if (p === "first") return async () => {
-          if (used) return s.first();
-          used = true;
-          if (afterRead) { const row = await s.first(); await action(); return row; }
-          await action(); return s.first();
-        };
-        const value = Reflect.get(s, p); return typeof value === "function" ? value.bind(s) : value;
-      } });
-      return wrap(original);
-    };
-  } });
-}
-
-for (const variant of ["legacy-triage-between-reads", "concurrent-on-between-reads"] as const) {
-  test(`R2 real D1: notice claim cancellation (${variant}) does not invent a permanent hold`, async () => {
+for (const variant of ["sibling-cleared-before-admission", "silent-on-before-admission"] as const) {
+  test(`R2 real D1: ${variant} is serialized with atomic claim/admission`, async () => {
     const { db, close } = await openRuntime();
     const calls: string[] = [];
     const network = spyOn(globalThis, "fetch").mockImplementation((async (_url: unknown, init?: RequestInit) => {
@@ -356,41 +333,30 @@ for (const variant of ["legacy-triage-between-reads", "concurrent-on-between-rea
       return Response.json({ ok: true, result: { message_id: 900 + calls.length } });
     }) as unknown as typeof fetch);
     const { setTestSilence } = await import("./db");
-    let releaseA!: () => void; const aGate = new Promise<void>(resolve => { releaseA = resolve; });
-    let releaseB!: () => void; const bGate = new Promise<void>(resolve => { releaseB = resolve; });
-    let bClaimed!: () => void; const bClaimedSignal = new Promise<void>(resolve => { bClaimed = resolve; });
-    let bDone!: Promise<void>;
     try {
       await f2Input(db, "bad", "0"); // bound current invalid revision, older created_at
       await db.prepare("INSERT INTO notices(notice_key,campaign_id,chat_id,reply_message_id,body,state,created_at) VALUES('rejected:legacy-10',?,-1001,10,'legacy warning','PENDING',?)")
         .bind(testConfig.campaignId, f2Now + 1).run();
-      // Sender B: claims the legacy row, pauses at its final gate until A's gate read is done.
-      const dbB = gateFirst(gateFirst(db, "UPDATE notices SET state='SENDING'", true, async () => { bClaimed(); }),
-        "SELECT 1 FROM notices WHERE", false, async () => { releaseA(); await bGate; });
-      // Sender A: claims the bound row first; after its refused gate read, B's triage completes before cancellation.
-      const dbA = gateFirst(gateFirst(gateFirst(db, "UPDATE notices SET state='SENDING'", true, async () => {
-        bDone = deliverNotices(dbB, testConfig, "synthetic-token", f2Now);
-        await bClaimedSignal;
-      }), "SELECT 1 FROM notices WHERE", false, () => aGate),
-        "SELECT 1 FROM notices WHERE", true, async () => {
-          releaseB(); await bDone;
-          if (variant === "concurrent-on-between-reads") await setTestSilence(db, testConfig, true, 42, "r2-on", f2Now + 500);
-        });
-      await deliverNotices(dbA, testConfig, "synthetic-token", f2Now);
-      expect(calls).toEqual([]); // neither sender reached the API
+      const { setTestSilence } = await import("./db");
+      const controlled = gateD1At(db, "INSERT INTO telegram_outbound_attempts", false, async () => {
+        if (variant === "sibling-cleared-before-admission") {
+          await db.prepare("UPDATE notices SET state='FAILED_KNOWN' WHERE notice_key='rejected:legacy-10'").run();
+        } else {
+          await setTestSilence(db, testConfig, true, 42, "r2-on", f2Now + 500);
+        }
+      });
+      await deliverNotices(controlled, testConfig, "synthetic-token", f2Now);
       expect(await db.prepare("SELECT state,sent_message_id FROM notices WHERE notice_key='rejected:legacy-10'").first())
-        .toEqual({ state: "FAILED_KNOWN", sent_message_id: null }); // legacy triage: known non-send
+        .toMatchObject({ state: variant === "sibling-cleared-before-admission" ? "FAILED_KNOWN" : "PENDING" });
       const bound = await db.prepare("SELECT state,publication_hold,claim_token FROM notices WHERE notice_key=?").bind(f2Key("bad")).first();
-      if (variant === "legacy-triage-between-reads") {
-        // The sibling no longer blocks at cancellation time: no new permanent hold.
-        expect(bound).toEqual({ state: "PENDING", publication_hold: 0, claim_token: null });
+      if (variant === "sibling-cleared-before-admission") {
+        expect(calls).toEqual(["warning:bad"]);
+        expect(bound).toMatchObject({ state: "SENT", publication_hold: 0, claim_token: null });
         await deliverNotices(db, testConfig, "synthetic-token", f2Now + 1000);
-        expect(calls).toEqual(["warning:bad"]); // one automatic send, no manual /notice_retry
+        expect(calls).toEqual(["warning:bad"]); // one automatic send
         expect(await f2State(db, "bad")).toMatchObject({ state: "SENT" });
-        await deliverNotices(db, testConfig, "synthetic-token", f2Now + 2000);
-        expect(calls).toEqual(["warning:bad"]); // no second automatic call
       } else {
-        // A concurrently committed /silent on keeps its real hold; OFF does not burst it.
+        expect(calls).toEqual([]);
         expect(bound).toEqual({ state: "PENDING", publication_hold: 1, claim_token: null });
         await deliverNotices(db, testConfig, "synthetic-token", f2Now + 1000);
         expect(calls).toEqual([]);

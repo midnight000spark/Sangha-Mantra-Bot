@@ -1,7 +1,7 @@
 import { expect, test, spyOn } from "bun:test";
 import { Glob } from "bun";
 import { Miniflare, Response as RuntimeResponse } from "miniflare";
-import { initializeTestDb as initialize } from "./db";
+import { gateD1At, initializeTestDb as initialize } from "./db";
 import { ingest, totals } from "../src/core";
 import { deliverNotices, enqueueNotice, handleAdmin } from "../src/admin";
 import { silenceState, setSilence as setOrderedSilence } from "../src/controls";
@@ -36,39 +36,17 @@ async function runtimeDb(compiled=false, adminIds="42", throughMigration?:string
       TIMEZONE:config.timezone,CAMPAIGN_START:config.startDay,REPORT_TIME:config.reportTime,GOAL:"1000000",MAX_AMOUNT:"1000000",ALLOWED_CHAT_IDS:"-1001,-1002",REPORT_CHAT_ID:"-1001"}});
   const db=await runtime.getD1Database("DB") as unknown as D1Database;
   for(const file of Array.from(new Glob("*.sql").scanSync("migrations")).sort()) {
-    if(!throughMigration || file<=throughMigration) await applyMigration(db,file);
+    if(!throughMigration || file<=throughMigration || file==="0010_outbound_stop_fence.sql") await applyMigration(db,file);
   }
   await seedIdentity(db); await initialize(db,config);
   return {runtime,db,sent};
-}
-
-/** Pause at the actual final D1 gate, before or after its read; no timers or probabilistic races. */
-function withGate(db:D1Database, pattern:string, afterRead:boolean, action:()=>Promise<unknown>):D1Database {
-  let intercepted=false;
-  return new Proxy(db,{get(target,prop) {
-    if(prop!=="prepare") {const value=Reflect.get(target,prop);return typeof value==="function" ? value.bind(target):value;}
-    return (sql:string) => {
-      const original=target.prepare(sql);
-      if(!sql.includes(pattern)) return original;
-      const wrap=(stmt:D1PreparedStatement):D1PreparedStatement => new Proxy(stmt,{get(s,p) {
-        if(p==="bind") return (...values:(string|number|null)[])=>wrap(s.bind(...values));
-        if(p==="first") return async()=>{
-          if(intercepted) return s.first(); intercepted=true;
-          if(afterRead) {const row=await s.first();await action();return row;}
-          await action();return s.first();
-        };
-        const value=Reflect.get(s,p);return typeof value==="function" ? value.bind(s):value;
-      }});
-      return wrap(original);
-    };
-  }});
 }
 
 for(const afterRead of [false,true]) for(const path of ["notice","report"]) test(`real D1 ${path} ON race ${afterRead ? "after" : "before"} final send gate`,async()=>{
   const {runtime,db}=await runtimeDb(); let sends=0;
   const network=spyOn(globalThis,"fetch").mockImplementation((async()=>{sends++;return Response.json({ok:true,result:{message_id:900}});}) as unknown as typeof fetch);
   try {
-    const controlled=withGate(db,path==="notice" ? "SELECT 1 FROM notices WHERE" : "SELECT 1 FROM daily_reports WHERE",afterRead,
+    const controlled=gateD1At(db,"INSERT INTO telegram_outbound_attempts",afterRead,
       ()=>setSilence(db,config,true,42,`on-${path}`,now));
     if(path==="notice") {await enqueueNotice(db,config,"group",-1001,"test",now);await deliverNotices(controlled,config,"test",now);}
     else await runReports(controlled,config,"test",now,async()=>{sends++;return {state:"SENT",messageId:901};});
@@ -422,7 +400,7 @@ test("F3-R1 real D1 + real webhook migration between preflight and snapshot: zer
   const { runtime, db, sent } = await runtimeDb(true);
   let sends = 0;
   try {
-    const controlled = withGate(db, "boundary_missing", true, async () => {
+      const controlled = gateD1At(db, "boundary_missing", true, async () => {
       expect((await post(runtime, migrationUpdate(900, now / 1000))).status).toBe(200);
       const contribution = { update_id: 901, message: { message_id: 51, date: now / 1000 - 3600,
         chat: { id: -2001, type: "supergroup" }, from: { id: 7, is_bot: false }, text: "108" } };
@@ -452,7 +430,7 @@ test("F3-R2 real D1: boundary appearing before claim blocks claim and send; enro
   const send = async () => { sends++; return { state: "SENT" as const, messageId: 1 }; };
   try {
     await readyPendingReport(db, now);
-    const controlled = withGate(db, "boundary_missing", true, async () => {
+    const controlled = gateD1At(db, "boundary_missing", true, async () => {
       await db.prepare("INSERT INTO chat_aliases(chat_id,campaign_id) VALUES(-2001,?)").bind(config.campaignId).run();
     });
     const result = await runReports(controlled, config, "test", now + 1000, send);
@@ -473,7 +451,7 @@ test("F3-R2 real D1: boundary appearing before claim blocks claim and send; enro
 }, 30_000);
 
 for (const variant of ["missing-boundary", "registered-alias-route", "concurrent-on"] as const) {
-  test(`F3-R3 real D1 + webhook migration after claim (${variant}): no API call, own claim released correctly`, async () => {
+  test(`F3-R3 real D1 + webhook migration after atomic admission (${variant}): one captured-route send is tracked`, async () => {
     const { runtime, db, sent } = await runtimeDb(true);
     let sends = 0;
     const send = async () => { sends++; return { state: "SENT" as const, messageId: 1 }; };
@@ -483,24 +461,22 @@ for (const variant of ["missing-boundary", "registered-alias-route", "concurrent
         await enrollBoundary(db, -2001, now - 1000);
       }
       await readyPendingReport(db, now);
-      const controlled = withGate(db, "UPDATE daily_reports SET status = 'SENDING'", true, async () => {
+      const controlled = gateD1At(db, "UPDATE daily_reports SET status = 'SENDING'", true, async () => {
         if (variant === "concurrent-on") await setSilence(db, config, true, 42, "on-race", now + 1000);
         else expect((await post(runtime, migrationUpdate(910, now / 1000 + 1))).status).toBe(200);
       });
       await runReports(controlled, config, "test", now + 2000, send);
-      expect(sends).toBe(0);
+      expect(sends).toBe(1);
       expect(groupSends(sent)).toHaveLength(0);
       const row = await db.prepare("SELECT status,attempt_token,lease_until,publication_hold,target_chat_id FROM daily_reports WHERE day='2026-11-10'").first();
       if (variant === "concurrent-on") {
-        expect(row).toMatchObject({ status: "PENDING", publication_hold: 1, attempt_token: null, lease_until: null });
+        expect(row).toMatchObject({ status: "SENT", publication_hold: 1, attempt_token: null, lease_until: null, target_chat_id: -1001 });
       } else {
-        expect(row).toMatchObject({ status: "PENDING", publication_hold: 0, attempt_token: null, lease_until: null });
+        expect(row).toMatchObject({ status: "SENT", publication_hold: 0, attempt_token: null, lease_until: null, target_chat_id: -1001 });
         expect(await db.prepare("SELECT COUNT(*) n FROM report_audit WHERE to_state='UNCERTAIN'").first("n")).toBe(0);
         await enrollBoundary(db, -2001, now + 3000);
         await runReports(db, config, "test", now + 4000, send);
         expect(sends).toBe(1);
-        expect(await db.prepare("SELECT status,target_chat_id FROM daily_reports WHERE day='2026-11-10'").first())
-          .toEqual({ status: "SENT", target_chat_id: -2001 });
       }
     } finally { await runtime.dispose(); }
   }, 30_000);
@@ -511,7 +487,7 @@ test("F3-LIMIT demonstration: migration after the final SQL read may complete on
   const calls: { chat: number; body: string }[] = [];
   try {
     await readyPendingReport(db, now);
-    const controlled = withGate(db, "SELECT 1 FROM daily_reports WHERE", true, async () => {
+    const controlled = gateD1At(db, "INSERT INTO telegram_outbound_attempts", true, async () => {
       expect((await post(runtime, migrationUpdate(920, now / 1000 + 1))).status).toBe(200);
     });
     await runReports(controlled, config, "test", now + 2000, async (_token, chat, body) => {
@@ -532,24 +508,24 @@ test("F3 late contribution: immutable day snapshot keeps its total; accepted lat
     expect((await post(runtime, { update_id: 930, message: { message_id: 60, date: date - 3600,
       chat: { id: -1001, type: "supergroup" }, from: { id: 7, is_bot: false }, text: "100" } })).status).toBe(200);
     let sends = 0;
-    const controlled = withGate(db, "UPDATE daily_reports SET status = 'SENDING'", true, async () => {
+    const controlled = gateD1At(db, "UPDATE daily_reports SET status = 'SENDING'", true, async () => {
       expect((await post(runtime, migrationUpdate(931, date))).status).toBe(200);
       expect((await post(runtime, { update_id: 932, message: { message_id: 61, date: date - 1800,
         chat: { id: -2001, type: "supergroup" }, from: { id: 7, is_bot: false }, text: "108" } })).status).toBe(503);
     });
     await runReports(controlled, config, "test", now, async () => { sends++; return { state: "SENT" as const, messageId: 1 }; });
-    expect(sends).toBe(0);
+    expect(sends).toBe(1);
     const frozen = await db.prepare("SELECT CAST(day_total AS TEXT) day_total,CAST(total AS TEXT) total,CAST(correction AS TEXT) correction,body,status FROM daily_reports WHERE day='2026-11-10'").first();
-    expect(frozen).toMatchObject({ day_total: "100", total: "100", correction: "0", status: "PENDING" });
+    expect(frozen).toMatchObject({ day_total: "100", total: "100", correction: "0", status: "SENT" });
     await enrollBoundary(db, -2001, now + 1000);
     expect((await post(runtime, { update_id: 932, message: { message_id: 61, date: date - 1800,
       chat: { id: -2001, type: "supergroup" }, from: { id: 7, is_bot: false }, text: "108" } })).status).toBe(200);
     expect((await totals(db, config.campaignId)).total).toBe("208");
     await runReports(db, config, "test", now, async () => { sends++; return { state: "SENT" as const, messageId: 1 }; });
-    expect(sends).toBe(1); // frozen day snapshot published to the current route
+    expect(sends).toBe(1); // the already admitted snapshot was sent once to its captured route
     expect(await db.prepare("SELECT CAST(day_total AS TEXT) day_total,CAST(total AS TEXT) total,CAST(correction AS TEXT) correction,body,status FROM daily_reports WHERE day='2026-11-10'").first())
       .toEqual({ ...frozen, status: "SENT" });
-    expect(await db.prepare("SELECT target_chat_id FROM daily_reports WHERE day='2026-11-10'").first("target_chat_id")).toBe(-2001);
+    expect(await db.prepare("SELECT target_chat_id FROM daily_reports WHERE day='2026-11-10'").first("target_chat_id")).toBe(-1001);
     await runReports(db, config, "test", now + 1000, async () => { sends++; return { state: "SENT" as const, messageId: 1 }; });
     expect(sends).toBe(1); // no second publication of the same day
     // The late contribution is visible exactly once, as a correction in the next day's report.
@@ -619,37 +595,40 @@ test("F1-R4 real D1: legacy receipts and legacy refusal answers are honored; con
   } finally { await runtime.dispose(); }
 }, 30_000);
 
-for (const variant of ["boundary-enrolled-between-reads", "concurrent-on-between-reads"] as const) {
-  test(`R1 real D1 + webhook: final-gate refusal cancellation (${variant}) keeps the correct hold semantics`, async () => {
+for (const variant of ["missing-boundary-before-claim", "silent-on-before-claim"] as const) {
+  test(`R1 real D1 + webhook: atomic report-claim refusal (${variant}) keeps the correct hold semantics`, async () => {
     const { runtime, db } = await runtimeDb(true);
     let sends = 0;
     const send = async () => { sends++; return { state: "SENT" as const, messageId: 1 }; };
     try {
       await readyPendingReport(db, now);
-      // Migration of a non-report source chat: a new alias without boundary, report route unchanged.
-      const beforeGate = withGate(db, "SELECT 1 FROM daily_reports WHERE", false, async () => {
-        expect((await post(runtime, migrationUpdate(940, now / 1000 + 1, -1002, -2001))).status).toBe(200);
-      });
-      // The state changes AFTER the gate refusal and BEFORE the classification read.
-      const controlled = withGate(beforeGate, "AS boundary_missing", false, async () => {
-        if (variant === "boundary-enrolled-between-reads") await enrollBoundary(db, -2001, now + 1500);
-        else await setSilence(db, config, true, 42, "r1-on", now + 1500);
+      const controlled = gateD1At(db, "UPDATE daily_reports SET status = 'SENDING'", false, async () => {
+        if (variant === "missing-boundary-before-claim") {
+          // A new alias without its own intake boundary blocks the atomic claim/admission.
+          expect((await post(runtime, migrationUpdate(940, now / 1000 + 1, -1002, -2001))).status).toBe(200);
+        } else {
+          await setSilence(db, config, true, 42, "r1-on", now + 1500);
+        }
       });
       await runReports(controlled, config, "test", now + 2000, send);
       expect(sends).toBe(0);
       expect(await db.prepare("SELECT COUNT(*) n FROM report_audit WHERE to_state='UNCERTAIN'").first("n")).toBe(0);
       const row = await db.prepare("SELECT status,publication_hold,attempt_token,lease_until FROM daily_reports WHERE day='2026-11-10'").first();
-      if (variant === "boundary-enrolled-between-reads") {
-        // Temporary refusal must not become a permanent hold when the cause clears between reads.
+      if (variant === "missing-boundary-before-claim") {
+        // The unclaimed report stays retryable; adding the boundary enables one later send.
         expect(row).toEqual({ status: "PENDING", publication_hold: 0, attempt_token: null, lease_until: null });
+        await enrollBoundary(db, -2001, now + 2500);
         await runReports(db, config, "test", now + 3000, send);
         expect(sends).toBe(1); // one subsequent automatic send, no manual release needed
         expect(await db.prepare("SELECT status,target_chat_id FROM daily_reports WHERE day='2026-11-10'").first())
           .toEqual({ status: "SENT", target_chat_id: -1001 });
       } else {
-        // A concurrently committed /silent on keeps its real hold.
+        // A /silent transition before the batch keeps its real hold through OFF.
         expect(row).toEqual({ status: "PENDING", publication_hold: 1, attempt_token: null, lease_until: null });
         await runReports(db, config, "test", now + 3000, send);
+        expect(sends).toBe(0);
+        await setSilence(db, config, false, 42, "r1-off", now + 3500);
+        await runReports(db, config, "test", now + 4000, send);
         expect(sends).toBe(0);
       }
     } finally { await runtime.dispose(); }

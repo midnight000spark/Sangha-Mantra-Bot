@@ -63,17 +63,41 @@ export async function setSilence(db: D1Database, config: Config, on: boolean, ac
 /** Prepared held-release statements, shared by the standalone helper and the unified decision batch. */
 export function heldReleaseStatements(db: D1Database, config: Config, day: string, actor: number, key: string, reason: string, now: number, nonce: string): D1PreparedStatement[] {
   return [
+    db.prepare(`INSERT INTO outbound_manual_decisions
+      (decision_id,campaign_id,operation,business_key,attempt_id,generation,actor_id,outcome,telegram_message_id,created_at)
+      SELECT ?,r.campaign_id,'REPORT',r.day,
+        (SELECT a.attempt_id FROM telegram_outbound_attempts a JOIN telegram_outbound_invocations i
+          ON i.invocation_id=a.invocation_id WHERE a.campaign_id=r.campaign_id AND a.operation='REPORT'
+            AND a.business_key=r.day AND a.state='UNCERTAIN' AND a.completed_at IS NOT NULL AND i.state<>'OPEN'
+          ORDER BY a.admitted_at DESC LIMIT 1),
+        COALESCE((SELECT a.gate_generation FROM telegram_outbound_attempts a JOIN telegram_outbound_invocations i
+          ON i.invocation_id=a.invocation_id WHERE a.campaign_id=r.campaign_id AND a.operation='REPORT'
+            AND a.business_key=r.day AND a.state='UNCERTAIN' AND a.completed_at IS NOT NULL AND i.state<>'OPEN'
+          ORDER BY a.admitted_at DESC LIMIT 1),c.generation),?,'FAILED_KNOWN',NULL,?
+      FROM daily_reports r JOIN campaign_outbound_control c ON c.campaign_id=r.campaign_id
+      WHERE r.campaign_id=? AND r.day=? AND r.status='PENDING' AND r.publication_hold=1
+        AND NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=r.campaign_id AND silent=1)
+        AND c.state='OPEN' AND NOT EXISTS(SELECT 1 FROM report_resolutions WHERE idempotency_key=?)
+        AND NOT EXISTS(SELECT 1 FROM outbound_manual_decisions WHERE decision_id=?)
+        AND NOT EXISTS(SELECT 1 FROM operational_events WHERE event_key=?)
+        AND NOT EXISTS(SELECT 1 FROM notices WHERE notice_key='admin:'||?)
+      ON CONFLICT(decision_id) DO NOTHING`)
+      .bind(key, actor, now, config.campaignId, day, key, key, key, key),
     db.prepare(`INSERT INTO operational_events(event_key,campaign_id,kind,actor_id,detail,created_at)
       SELECT ?,?,'HELD_REPORT_RELEASE',?,?,? WHERE EXISTS(SELECT 1 FROM daily_reports
         WHERE campaign_id=? AND day=? AND status='PENDING' AND publication_hold=1)
         AND NOT EXISTS(SELECT 1 FROM campaign_controls WHERE campaign_id=? AND silent=1)
+        AND EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
         AND NOT EXISTS(SELECT 1 FROM report_resolutions WHERE idempotency_key=?)
+        AND EXISTS(SELECT 1 FROM outbound_manual_decisions WHERE decision_id=? AND campaign_id=? AND operation='REPORT' AND business_key=?)
         AND NOT EXISTS(SELECT 1 FROM notices WHERE notice_key='admin:'||?)
       ON CONFLICT(event_key) DO NOTHING`)
-      .bind(key, config.campaignId, actor, JSON.stringify({ day, reason, nonce }), now, config.campaignId, day, config.campaignId, key, key),
+      .bind(key, config.campaignId, actor, JSON.stringify({ day, reason, nonce }), now,
+        config.campaignId, day, config.campaignId, config.campaignId, key, key, config.campaignId, day, key),
     db.prepare(`UPDATE daily_reports SET publication_hold=0,updated_at=? WHERE campaign_id=? AND day=? AND status='PENDING'
+      AND EXISTS(SELECT 1 FROM campaign_outbound_control WHERE campaign_id=? AND state='OPEN')
       AND EXISTS(SELECT 1 FROM operational_events WHERE event_key=? AND json_extract(detail,'$.nonce')=?) RETURNING day`)
-      .bind(now, config.campaignId, day, key, nonce),
+      .bind(now, config.campaignId, day, config.campaignId, key, nonce),
   ];
 }
 
@@ -81,5 +105,5 @@ export function heldReleaseStatements(db: D1Database, config: Config, day: strin
 export async function releaseHeldReport(db: D1Database, config: Config, day: string, actor: number, key: string, reason: string, now: number) {
   if (!config.adminIds.includes(actor)) throw new Error("Administrator is not authorized");
   const rows = await db.batch(heldReleaseStatements(db, config, day, actor, key, reason, now, crypto.randomUUID()));
-  return (rows[1]?.results.length ?? 0) > 0;
+  return (rows[2]?.results.length ?? 0) > 0;
 }

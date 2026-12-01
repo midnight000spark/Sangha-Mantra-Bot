@@ -9,7 +9,7 @@ export function stateText(state: string, held = 0) {
   const labels: Record<string, string> = { PENDING: "ожидает отправки", SENDING: "отправляется", SENT: "отправка подтверждена",
     UNCERTAIN: "UNCERTAIN — результат неизвестен; сначала проверить Telegram", FAILED_KNOWN: "отправка отклонена",
     VALID: "принято", INVALID: "не содержит допустимого вклада", REVIEW: "требует проверки" };
-  return `${labels[state] ?? state}${held && state !== "SENT" ? "; удерживается режимом тишины, требуется отдельное решение" : ""}`;
+  return `${labels[state] ?? state}${held && state !== "SENT" ? "; публикация удерживается, требуется отдельное решение" : ""}`;
 }
 export function inspectText(row: Contribution, config: Config) {
   return `Накопление: ${row.source_chat_id}/${row.message_id}
@@ -34,6 +34,10 @@ export function adminHelp(config: Config) {
 /silent или /silent on — прекратить все автоматические сообщения в группе. Учёт, правки, журнал и ответы в личке продолжаются. Уже разрешённый запрос в Telegram может завершиться.
 /silent status — состояние, время и автор изменения.
 /silent off — вернуть обычную отправку новых сообщений. Пропущенные уведомления/отчёты остаются удержаны: проверьте /reports и /notices, решайте по одному.
+/outbound_stop — отдельный аварийный STOP всех исходящих Telegram-действий. Подтверждение не отправляется; состояние проверяется в D1.
+/outbound_reopen <подписанный DRAIN_REOPEN token> — токен выдаёт отдельный хранитель ключа после сверки D1, журнала invocation и Telegram pending_update_count=0.
+/outbound_invocation_resolve <подписанный INVOCATION_COMPLETION token> — только после доказанного завершения конкретного invocation.
+/outbound_resolve <подписанный ATTEMPT_RESOLUTION token> — после terminal invocation и сверки конкретной attempt; администратор не может подменить Telegram ID или pending count.
 Пришлите ссылку на сообщение группы либо /recent (последние 20), затем «Исправить», новое число, причина. /cancel — отменить диалог.
 
 Примеры синтаксиса: номер 123 условный, замените на проверенный номер сообщения!
